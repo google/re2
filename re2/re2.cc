@@ -736,7 +736,10 @@ bool RE2::Match(absl::string_view text,
   size_t bit_state_text_max_size = prog_->bit_state_text_max_size();
 
 #ifdef RE2_HAVE_THREAD_LOCAL
-  hooks::context = this;
+  struct ContextGuard {
+    explicit ContextGuard(const RE2* re) { hooks::context = re; }
+    ~ContextGuard() { hooks::context = NULL; }
+  } context_guard(this);
 #endif
   bool dfa_failed = false;
   bool skipped_test = false;
