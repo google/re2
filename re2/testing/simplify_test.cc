@@ -115,7 +115,7 @@ static Test tests[] = {
   { "(?i)k", "[Kk\\x{212a}]" },
   { "(?i)\\x{212a}", "[Kk\\x{212a}]" },
   { "(?i)[a-z]", "[A-Za-z\\x{17f}\\x{212a}]" },
-  { "(?i)[\\x00-\\x{FFFD}]", "[\\x00-\\x{fffd}]" },
+  { "(?i)[\\x00-\\x{FFFD}]", "[\\x00-\\x{fffd}\\x{1df95}]" },
   { "(?i)[\\x00-\\x{10ffff}]", "." },
 
   // Empty string as a regular expression.
