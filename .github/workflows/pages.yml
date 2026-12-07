@@ -7,7 +7,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container:
-      image: emscripten/emsdk
+      image: emscripten/emsdk@sha256:703408bd4840c3e2be1a774b7887bd2f70371e4be59c797a3de04e5e09144a11 # 7.0.3
       # Don't run as root within the container.
       # Neither Git nor Bazel appreciates that.
       # 1001 is the GitHub Actions runner user.
