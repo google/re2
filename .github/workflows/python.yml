@@ -13,10 +13,10 @@ permissions:
   contents: read
 jobs:
   wheel-linux:
-    name: Linux ${{ matrix.os }}, ${{ matrix.arch.name }}, Python ${{ matrix.ver }}
+    name: Linux manylinux_2_28, ${{ matrix.arch.name }}, Python ${{ matrix.ver }}
     runs-on: ${{ matrix.arch.runs-on }}
     container:
-      image: quay.io/pypa/${{ matrix.os }}_${{ matrix.arch.python-name }}
+      image: ${{ matrix.arch.image }}
       # Don't run as root within the container.
       # Neither Git nor Bazel appreciates that.
       # 1001 is the GitHub Actions runner user.
@@ -24,10 +24,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The manylinux images are pinned by digest, so they do not pick up
+        # new Python patch releases on their own. To update, take the digest
+        # of the newest tag from https://quay.io/repository/pypa/manylinux_2_28_x86_64
+        # and https://quay.io/repository/pypa/manylinux_2_28_aarch64.
         arch:
-          - { name: X64,   python-name: x86_64,  runs-on: [ubuntu-latest]              }
-          - { name: ARM64, python-name: aarch64, runs-on: [ubuntu-24.04-arm] }
-        os: [manylinux_2_28]
+          - name: X64
+            runs-on: [ubuntu-latest]
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:d325f4e0a9735c2dd2f37e20ebd5e3c062ad21de0f33cdb8b932d094662f0c05 # 2026.12.05-4
+          - name: ARM64
+            runs-on: [ubuntu-24.04-arm]
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:30c76996869faa6f490fd7f77ba3f67a87618addce04f32e7c5ce0e012777b46 # 2026.12.05-4
         # Keep in sync with ci-bazel.yml and list below.
         # Also, when bumping the minimum version, update ../../python/setup.py.
         ver: ['3.11', '3.12', '3.13', '3.14', '3.15']

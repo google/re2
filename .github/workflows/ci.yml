@@ -36,7 +36,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ver: [18, 19, 20]
+        # The ubuntu-latest image (Ubuntu 26.04) provides Clang 20, 21 and 22.
+        # Newer versions are installed from apt.llvm.org.
+        ver: [20, 21, 22, 23]
     env:
       CC: clang-${{ matrix.ver }}
       CXX: clang++-${{ matrix.ver }}
@@ -45,8 +47,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install Clang ${{ matrix.ver }}
         run: |
+          if command -v "${CC}" >/dev/null; then
+            exit 0
+          fi
           # Avoid `Conflicts: python3-lldb-x.y` between packages.
-          sudo apt purge -y python3-lldb-14
+          OLD=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'python3-lldb-*' 2>/dev/null | awk '$1 == "ii" { print $2 }')
+          if [ -n "${OLD}" ]; then
+            sudo apt-get purge -y ${OLD}
+          fi
           wget https://apt.llvm.org/llvm.sh
           chmod +x ./llvm.sh
           sudo ./llvm.sh ${{ matrix.ver }}
@@ -63,13 +71,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ver: [12, 13, 14]
+        # The ubuntu-latest image (Ubuntu 26.04) provides GCC 13, 14 and 15.
+        # Newer versions are installed from the Ubuntu archive.
+        ver: [13, 14, 15, 16]
     env:
       CC: gcc-${{ matrix.ver }}
       CXX: g++-${{ matrix.ver }}
       PKG_CONFIG_PATH: /usr/local/share/vcpkg/installed/x64-linux/lib/pkgconfig
     steps:
       - uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+      - name: Install GCC ${{ matrix.ver }}
+        run: |
+          if command -v "${CC}" >/dev/null && command -v "${CXX}" >/dev/null; then
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y "${CC}" "${CXX}"
+        shell: bash
       - name: Install Abseil, GoogleTest and Benchmark
         run: |
           vcpkg update
