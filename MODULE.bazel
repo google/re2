@@ -6,7 +6,7 @@
 
 module(
     name = "re2",
-    version = "2025-11-05",
+    version = "2026-12-08",
     compatibility_level = 1,
 )
 
