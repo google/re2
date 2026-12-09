@@ -295,6 +295,34 @@ TEST(FilteredRE2Test, EmptyStringInStringSetBug) {
                                  "EmptyStringInStringSetBug", &v));
 }
 
+TEST(FilteredRE2Test, PruneKeepsLastEdgeBug) {
+  // Bug due to the edge pruning heuristic in PrefilterTree removing every
+  // edge into an AND node, which left no child able to trigger the node,
+  // so the regexp didn't pass the filter even though it matched the text.
+  // Both "sss" and "ttt" are children of ten AND nodes here, which is
+  // enough for the heuristic to want to prune their edges to "sss.*ttt".
+  std::string regexp;
+  for (char c = 'a'; c <= 'i'; c++)
+    regexp += std::string(1, c) + "xx.*sss|";
+  for (char c = 'l'; c <= 't'; c++)
+    regexp += std::string(1, c) + "yy.*ttt|";
+  regexp += "sss.*ttt";
+
+  FilterTestVars v;
+  int id;
+  v.f.Add(regexp, v.opts, &id);
+  v.f.Compile(&v.atoms);
+
+  for (size_t i = 0; i < v.atoms.size(); i++)
+    if (v.atoms[i] == "sss" || v.atoms[i] == "ttt")
+      v.atom_indices.push_back(static_cast<int>(i));
+  ASSERT_EQ(size_t{2}, v.atom_indices.size());
+
+  v.f.AllMatches("sssttt", v.atom_indices, &v.matches);
+  ASSERT_EQ(size_t{1}, v.matches.size());
+  EXPECT_EQ(id, v.matches[0]);
+}
+
 TEST(FilteredRE2Test, MoveSemantics) {
   FilterTestVars v1;
   int id;

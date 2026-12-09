@@ -246,6 +246,9 @@ void PrefilterTree::AssignUniqueIds(NodeSet* nodes,
     // pruning the remaining children's edges to the current node.
     // Our nominal target is one, so the threshold is log(1) == 0;
     // pruning occurs iff the child has more than nine edges left.
+    // The current node must keep at least one edge, however: pruning
+    // the last one would leave it with no child that can ever trigger
+    // it, which would discard matches instead of just precision.
     double log_num_triggered = log_num_regexps;
     for (const auto& pair : entries_by_num_edges) {
       int child_id = pair.second;
@@ -253,7 +256,8 @@ void PrefilterTree::AssignUniqueIds(NodeSet* nodes,
       if (log_num_triggered > 0.) {
         log_num_triggered += std::log(parents.size());
         log_num_triggered -= log_num_regexps;
-      } else if (parents.size() > 9) {
+      } else if (parents.size() > 9 &&
+                 entries_[id].propagate_up_at_count > 1) {
         auto it = std::find(parents.begin(), parents.end(), id);
         if (it != parents.end()) {
           parents.erase(it);
