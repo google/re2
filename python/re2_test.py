@@ -9,6 +9,7 @@ import re
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import _re2
 import re2
 
 
@@ -489,6 +490,35 @@ class FilterTest(absltest.TestCase):
     with self.assertRaisesRegex(re2.error,
                                 r'Match\(\) called before compiling'):
       f.Match('')
+
+
+class OffsetConversionTest(parameterized.TestCase):
+  """Contains tests for the offset conversion helpers.
+
+  These call _re2 directly because re2 always clamps pos and endpos to the
+  length of the text, so it can never pass offsets that are out of range.
+  """
+
+  # 'a' is one byte, '\u00e9' is two bytes and '\u20ac' is three bytes.
+  TEXT = 'a\u00e9\u20acz'.encode()
+
+  @parameterized.parameters((-1, 3), (0, 4), (0, 2**40), (3, 2), (4, 4))
+  def test_bytes_to_char_len_out_of_range(self, pos, endpos):
+    with self.assertRaises(ValueError):
+      _re2.BytesToCharLen(b'abc', pos, endpos)
+
+  @parameterized.parameters(-1, -(2**40), 4)
+  def test_char_len_to_bytes_out_of_range(self, pos):
+    with self.assertRaises(ValueError):
+      _re2.CharLenToBytes(b'abc', pos, 1)
+
+  @parameterized.parameters((0, 7, 4), (3, 6, 1), (0, 0, 0), (7, 7, 0))
+  def test_bytes_to_char_len(self, pos, endpos, expected):
+    self.assertEqual(expected, _re2.BytesToCharLen(self.TEXT, pos, endpos))
+
+  @parameterized.parameters((0, 4, 7), (1, 2, 5), (7, 1, 0))
+  def test_char_len_to_bytes(self, pos, length, expected):
+    self.assertEqual(expected, _re2.CharLenToBytes(self.TEXT, pos, length))
 
 
 if __name__ == '__main__':

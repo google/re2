@@ -47,11 +47,24 @@ static inline int OneCharLen(const char* ptr) {
   return "\1\1\1\1\1\1\1\1\1\1\1\1\2\2\3\4"[(*ptr & 0xFF) >> 4];
 }
 
+// pos and endpos are offsets into the buffer and come straight from Python,
+// so they must be bounds checked before being used in pointer arithmetic:
+// out of range values would otherwise yield pointers outside of the buffer
+// and hence out of bounds reads.
+static inline void CheckRange(absl::string_view text, ssize_t pos,
+                              ssize_t endpos) {
+  if (pos < 0 || pos > endpos || endpos > static_cast<ssize_t>(text.size())) {
+    throw py::value_error(
+        "pos and endpos must satisfy 0 <= pos <= endpos <= len(text)");
+  }
+}
+
 // Helper function for when Python encodes str to bytes and then needs to
 // convert str offsets to bytes offsets. Assumes that text is valid UTF-8.
 ssize_t CharLenToBytes(py::buffer buffer, ssize_t pos, ssize_t len) {
   auto bytes = buffer.request();
   auto text = FromBytes(bytes);
+  CheckRange(text, pos, static_cast<ssize_t>(text.size()));
   auto ptr = text.data() + pos;
   auto end = text.data() + text.size();
   while (ptr < end && len > 0) {
@@ -66,6 +79,7 @@ ssize_t CharLenToBytes(py::buffer buffer, ssize_t pos, ssize_t len) {
 ssize_t BytesToCharLen(py::buffer buffer, ssize_t pos, ssize_t endpos) {
   auto bytes = buffer.request();
   auto text = FromBytes(bytes);
+  CheckRange(text, pos, endpos);
   auto ptr = text.data() + pos;
   auto end = text.data() + endpos;
   ssize_t len = 0;
