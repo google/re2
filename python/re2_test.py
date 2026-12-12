@@ -274,6 +274,16 @@ class ReRegexpTest(parameterized.TestCase):
       (b'\\w+', b'MEEP', b'Hello, world.', 1, b'MEEP, world.', 1),
       (u'\\\\', u'\\\\\\\\', u'Hello,\\world.', 0, u'Hello,\\\\world.', 1),
       (b'\\\\', b'\\\\\\\\', b'Hello,\\world.', 0, b'Hello,\\\\world.', 1),
+      (u'a', u'caf\u00e9', u'aa', 0, u'caf\u00e9caf\u00e9', 2),
+      (u'a', u'\ud55c\uae00', u'aa', 1, u'\ud55c\uae00a', 1),
+      (u'a', u'\U0001f600', u'a', 0, u'\U0001f600', 1),
+      (u'(?P<word>a)', u'\ud55c\uae00\\g<word> caf\u00e9\\1',
+       u'a', 0, u'\ud55c\uae00a caf\u00e9a', 1),
+      (u'(a)(b)?', u'\u00e9\\2\\1', u'a', 0, u'\u00e9a', 1),
+      (u'a', u'\\\u00e9', u'a', 0, u'\\\u00e9', 1),
+      (u'a', u'\ud55c\uae00', u'b', 0, u'b', 0),
+      (u'a', lambda match: u'\ud55c\uae00', u'a', 0, u'\ud55c\uae00', 1),
+      (b'(a)', b'caf\xc3\xa9\\1', b'a', 0, b'caf\xc3\xa9a', 1),
   )
   def test_subn_sub(self, pattern, repl, text, count, expected_joined_pieces,
                     expected_numsplit):
@@ -353,6 +363,27 @@ class ReMatchTest(parameterized.TestCase):
     self.assertEqual(u'\u2665\n!', match.expand(u'\\g<S>\\n\\g<P>'))
     self.assertEqual(u'\\1\\2\n\u2665!', match.expand(u'\\\\1\\\\2\\n\\1\\2'))
 
+  @parameterized.parameters(
+      (u'caf\u00e9', u'caf\u00e9'),
+      (u'\ud55c\uae00', u'\ud55c\uae00'),
+      (u'\U0001f600', u'\U0001f600'),
+      (u'\u00e9\\g<word>:\\1\\n', u'\u00e9\ud55c\uae00:\ud55c\uae00\n'),
+  )
+  def test_expand_with_unicode_literals(self, template, expected):
+    match = self.MODULE.fullmatch(u'(?P<word>.*)', u'\ud55c\uae00')
+    self.assertEqual(expected, match.expand(template))
+
+  @parameterized.product(
+      counts=((1, 1), (2, 1), (3, 2), (4, 2)),
+      text=(u'\u00e9', u'\ud55c\uae00', u'\U0001f600'),
+  )
+  def test_expand_with_backslashes_before_unicode(self, counts, text):
+    count, expected_count = counts
+    match = self.MODULE.fullmatch(u'a', u'a')
+    template = u'\\' * count + text
+    expected = u'\\' * expected_count + text
+    self.assertEqual(expected, match.expand(template))
+
   def test_expand_with_octal(self):
     pattern = u'()()()()()()()()()(\\w+)'
     text = u'Hello, world.'
@@ -431,6 +462,15 @@ class Re2MatchTest(ReMatchTest):
   """Contains tests that apply to the re2 module only."""
 
   MODULE = re2
+
+  @parameterized.parameters(
+      (u'\\u2665\\U0001f600\\N{SNOWMAN}', u'\u2665\U0001f600\u2603'),
+      (u'caf\u00e9\\u2665\\U0001f600\\N{SNOWMAN}',
+       u'caf\u00e9\u2665\U0001f600\u2603'),
+  )
+  def test_expand_with_unicode_escapes(self, template, expected):
+    match = self.MODULE.fullmatch(u'a', u'a')
+    self.assertEqual(expected, match.expand(template))
 
 
 class SetTest(absltest.TestCase):

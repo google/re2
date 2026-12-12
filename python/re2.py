@@ -384,9 +384,28 @@ class _Match(object):
     pieces[-1] += template
     return pieces
 
+  @staticmethod
+  def _unescape_unicode(piece):
+    if not piece.isascii():
+      # Encode Unicode literals as ASCII escapes. An unpaired backslash must
+      # remain literal instead of consuming the escape we insert after it.
+      chunks = []
+      escaped = False
+      for char in piece:
+        if char.isascii():
+          chunks.append(char)
+        else:
+          if escaped:
+            chunks.append('\\')
+          chunks.append(
+              char.encode('ascii', 'backslashreplace').decode('ascii'))
+        escaped = char == '\\' and not escaped
+      piece = ''.join(chunks)
+    return codecs.unicode_escape_decode(piece)
+
   def expand(self, template):
     if isinstance(template, str):
-      unescape = codecs.unicode_escape_decode
+      unescape = self._unescape_unicode
     else:
       unescape = codecs.escape_decode
     empty = type(template)()
