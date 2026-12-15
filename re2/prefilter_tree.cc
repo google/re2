@@ -28,7 +28,7 @@ PrefilterTree::PrefilterTree()
 
 PrefilterTree::PrefilterTree(int min_atom_len)
     : compiled_(false),
-      min_atom_len_(min_atom_len) {
+      min_atom_len_(std::max(0, min_atom_len)) {
 }
 
 PrefilterTree::~PrefilterTree() {
@@ -283,8 +283,13 @@ void PrefilterTree::RegexpsGivenStrings(
   } else {
     IntMap regexps_map(static_cast<int>(prefilter_vec_.size()));
     std::vector<int> matched_atom_ids;
-    for (size_t j = 0; j < matched_atoms.size(); j++)
-      matched_atom_ids.push_back(atom_index_to_id_[matched_atoms[j]]);
+    for (size_t j = 0; j < matched_atoms.size(); j++) {
+      int atom_index = matched_atoms[j];
+      if (atom_index < 0 ||
+          static_cast<size_t>(atom_index) >= atom_index_to_id_.size())
+        continue;
+      matched_atom_ids.push_back(atom_index_to_id_[atom_index]);
+    }
     PropagateMatch(matched_atom_ids, &regexps_map);
     for (IntMap::const_iterator it = regexps_map.begin();
          it != regexps_map.end();
@@ -331,6 +336,11 @@ void PrefilterTree::PropagateMatch(const std::vector<int>& atom_ids,
 
 // Debugging help.
 void PrefilterTree::PrintPrefilter(int regexpid) {
+  if (regexpid < 0 || static_cast<size_t>(regexpid) >= prefilter_vec_.size()) {
+    ABSL_LOG(ERROR) << "PrintPrefilter called with out-of-range regexpid: "
+                    << regexpid;
+    return;
+  }
   ABSL_LOG(ERROR) << DebugNodeString(prefilter_vec_[regexpid]);
 }
 
@@ -353,6 +363,8 @@ void PrefilterTree::PrintDebugInfo(NodeSet* nodes) {
 }
 
 std::string PrefilterTree::DebugNodeString(Prefilter* node) const {
+  if (node == NULL)
+    return "<nil>";
   std::string node_string = "";
   if (node->op() == Prefilter::ATOM) {
     ABSL_DCHECK(!node->atom().empty());
