@@ -8,6 +8,7 @@
 #include "re2/re2.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -22,6 +23,7 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "gtest/gtest.h"
+#include "re2/prog.h"
 #include "re2/regexp.h"
 
 #if !defined(_MSC_VER) && !defined(__CYGWIN__) && !defined(__MINGW32__)
@@ -1694,6 +1696,55 @@ TEST(RE2, InitNULL) {
   ASSERT_TRUE(re.ok());
   ASSERT_TRUE(RE2::FullMatch("", re));
   ASSERT_TRUE(RE2::FullMatch("", NULL));
+}
+
+TEST(RE2, NegativeSubmatchCount) {
+  // Force DFA OOM so Match() falls back to BitState with ncap == nsubmatch.
+  RE2::Options opts;
+  opts.set_log_errors(false);
+  opts.set_max_mem(1024);
+  RE2 re("(a|b)+", opts);
+  ASSERT_TRUE(re.ok());
+  EXPECT_FALSE(re.Match("aa", 0, 2, RE2::UNANCHORED, nullptr, -1));
+  EXPECT_FALSE(re.Match("aa", 0, 2, RE2::ANCHOR_START, nullptr, -1));
+  EXPECT_FALSE(re.Match("aa", 0, 2, RE2::ANCHOR_BOTH, nullptr, INT_MIN));
+
+  // Verify default-options Match() also rejects negative nsubmatch.
+  RE2 simple("abc", RE2::Quiet);
+  ASSERT_TRUE(simple.ok());
+  absl::string_view m;
+  EXPECT_FALSE(simple.Match("abc", 0, 3, RE2::UNANCHORED, &m, -1));
+  EXPECT_FALSE(simple.Match("abc", 0, 3, RE2::ANCHOR_START, nullptr, -1));
+
+  // Verify direct Prog::SearchBitState() and Prog::SearchOnePass() callers.
+  Regexp* regexp = Regexp::Parse("abc", Regexp::LikePerl, nullptr);
+  ASSERT_TRUE(regexp != nullptr);
+  Prog* prog = regexp->CompileToProg(0);
+  ASSERT_TRUE(prog != nullptr);
+  ASSERT_TRUE(prog->CanBitState());
+  ASSERT_TRUE(prog->IsOnePass());
+  EXPECT_FALSE(prog->SearchBitState("abc", "abc", Prog::kUnanchored,
+                                    Prog::kFirstMatch, nullptr, -1));
+  EXPECT_FALSE(prog->SearchBitState("abc", "abc", Prog::kAnchored,
+                                    Prog::kFullMatch, nullptr, INT_MIN));
+  EXPECT_FALSE(prog->SearchOnePass("abc", "abc", Prog::kAnchored,
+                                   Prog::kFirstMatch, nullptr, -1));
+  EXPECT_FALSE(prog->SearchOnePass("abc", "abc", Prog::kAnchored,
+                                   Prog::kFullMatch, nullptr, INT_MIN));
+  delete prog;
+  regexp->Decref();
+}
+
+TEST(RE2, NegativeDoMatchArgCount) {
+  RE2 simple("abc", RE2::Quiet);
+  ASSERT_TRUE(simple.ok());
+  absl::string_view sp = "abc";
+  EXPECT_FALSE(RE2::ConsumeN(&sp, simple, nullptr, -1));
+  EXPECT_EQ(sp, "abc");
+  EXPECT_FALSE(RE2::FindAndConsumeN(&sp, simple, nullptr, -1));
+  EXPECT_EQ(sp, "abc");
+  EXPECT_FALSE(RE2::FullMatchN("abc", simple, nullptr, -2));
+  EXPECT_FALSE(RE2::PartialMatchN("abc", simple, nullptr, INT_MIN));
 }
 
 }  // namespace re2
