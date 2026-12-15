@@ -69,6 +69,11 @@ void Prog::TESTING_ONLY_set_dfa_should_bail_when_slow(bool b) {
 // Generates a lot of output -- only useful for debugging.
 static const bool ExtraDebug = false;
 
+// In addition to what we allocate per State, the state cache hash table incurs
+// about 18 bytes per State*. Worst case for non-small sets is it being half
+// full, where each value present takes up 1 byte hash sample plus the pointer.
+static const int kStateCacheOverhead = 18;
+
 // A DFA implementation of a regular expression program.
 // Since this is entirely a forward declaration mandated by C++,
 // some of the comments here are better understood after reading
@@ -455,8 +460,20 @@ DFA::DFA(Prog* prog, Prog::MatchKind kind, int64_t max_mem)
   // list count for the upper bound, not the program size.
   int nnext = prog_->bytemap_range() + 1;  // + 1 for kByteEndText slot
   int64_t one_state = sizeof(State) + nnext*sizeof(std::atomic<State*>) +
-                      (prog_->list_count()+nmark)*sizeof(int);
-  if (state_budget_ < 20*one_state) {
+                      (prog_->list_count()+nmark)*sizeof(int) +
+                      kStateCacheOverhead;
+  int64_t min_budget = 20*one_state;
+  if (kind_ == Prog::kManyMatch) {
+    // WorkqToCachedState appends MatchSep and up to inst_count(kInstMatch)
+    // match IDs; after ResetCache, InlinedSearchLoop needs room for start,
+    // the current state, and the next state simultaneously.
+    int64_t max_match_state =
+        one_state +
+        (static_cast<int64_t>(1) + prog_->inst_count(kInstMatch)) *
+            static_cast<int64_t>(sizeof(int));
+    min_budget = std::max(min_budget, one_state + 2*max_match_state);
+  }
+  if (state_budget_ < min_budget) {
     init_failed_ = true;
     return;
   }
@@ -760,12 +777,7 @@ DFA::State* DFA::CachedState(int* inst, int ninst, uint32_t flag) {
     return *it;
   }
 
-  // Must have enough memory for new state.
-  // In addition to what we're going to allocate,
-  // the state cache hash table seems to incur about 18 bytes per
-  // State*. Worst case for non-small sets is it being half full, where each
-  // value present takes up 1 byte hash sample plus the pointer itself.
-  const int kStateCacheOverhead = 18;
+  // Must have enough memory for new state (including kStateCacheOverhead).
   int nnext = prog_->bytemap_range() + 1;  // + 1 for kByteEndText slot
   int mem = sizeof(State) + nnext*sizeof(std::atomic<State*>);
   int instmem = ninst*sizeof(int);
