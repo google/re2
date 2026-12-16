@@ -216,6 +216,9 @@ static inline OneState* IndexToNode(uint8_t* nodes, int statesize,
 bool Prog::SearchOnePass(absl::string_view text, absl::string_view context,
                          Anchor anchor, MatchKind kind,
                          absl::string_view* match, int nmatch) {
+  if (nmatch < 0)
+    return false;
+
   if (anchor != kAnchored && kind != kFullMatch) {
     ABSL_LOG(DFATAL) << "Cannot use SearchOnePass for unanchored matches.";
     return false;

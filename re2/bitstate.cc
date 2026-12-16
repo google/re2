@@ -363,6 +363,9 @@ bool BitState::Search(absl::string_view text, absl::string_view context,
 bool Prog::SearchBitState(absl::string_view text, absl::string_view context,
                           Anchor anchor, MatchKind kind,
                           absl::string_view* match, int nmatch) {
+  if (nmatch < 0)
+    return false;
+
   // If full match, we ask for an anchored longest match
   // and then check that match[0] == text.
   // So make sure match[0] exists.

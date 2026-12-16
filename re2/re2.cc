@@ -676,6 +676,12 @@ bool RE2::Match(absl::string_view text,
     return false;
   }
 
+  if (nsubmatch < 0) {
+    if (options_.log_errors())
+      ABSL_LOG(ERROR) << "RE2: invalid nsubmatch: " << nsubmatch;
+    return false;
+  }
+
   absl::string_view subtext = text;
   subtext.remove_prefix(startpos);
   subtext.remove_suffix(text.size() - endpos);
@@ -927,7 +933,7 @@ bool RE2::DoMatch(absl::string_view text,
     return false;
   }
 
-  if (NumberOfCapturingGroups() < n) {
+  if (n < 0 || NumberOfCapturingGroups() < n) {
     // RE has fewer capturing groups than number of Arg pointers passed in.
     return false;
   }
