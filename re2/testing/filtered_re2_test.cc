@@ -14,6 +14,8 @@
 #include "absl/base/macros.h"
 #include "absl/log/absl_log.h"
 #include "gtest/gtest.h"
+#include "re2/prefilter.h"
+#include "re2/prefilter_tree.h"
 #include "re2/re2.h"
 
 namespace re2 {
@@ -338,6 +340,61 @@ TEST(FilteredRE2Test, MoveSemantics) {
   EXPECT_EQ(0, v1.matches[0]);
   v1.f.AllMatches("abc bar2 xyz", {0}, &v1.matches);
   EXPECT_EQ(size_t{0}, v1.matches.size());
+}
+
+TEST(FilteredRE2Test, OutOfRangeMatchedAtoms) {
+  FilterTestVars v;
+  int id;
+  ASSERT_EQ(RE2::NoError, v.f.Add("foo\\d+", v.opts, &id));
+  ASSERT_EQ(0, id);
+  v.f.Compile(&v.atoms);
+  ASSERT_EQ(size_t{1}, v.atoms.size());
+
+  std::vector<int> positive_oob = {1, 1000000};
+  EXPECT_EQ(-1, v.f.FirstMatch("foo1", positive_oob));
+  EXPECT_FALSE(v.f.AllMatches("foo1", positive_oob, &v.matches));
+  EXPECT_TRUE(v.matches.empty());
+  v.f.AllPotentials(positive_oob, &v.matches);
+  EXPECT_TRUE(v.matches.empty());
+
+  std::vector<int> negative_oob = {-1, -100};
+  EXPECT_EQ(-1, v.f.FirstMatch("foo1", negative_oob));
+  EXPECT_FALSE(v.f.AllMatches("foo1", negative_oob, &v.matches));
+  EXPECT_TRUE(v.matches.empty());
+  v.f.AllPotentials(negative_oob, &v.matches);
+  EXPECT_TRUE(v.matches.empty());
+
+  // Valid atom alongside out-of-range atoms still matches safely.
+  std::vector<int> mixed_atoms = {-5, 0, 42};
+  EXPECT_EQ(0, v.f.FirstMatch("foo1", mixed_atoms));
+  EXPECT_TRUE(v.f.AllMatches("foo1", mixed_atoms, &v.matches));
+  ASSERT_EQ(size_t{1}, v.matches.size());
+  EXPECT_EQ(0, v.matches[0]);
+}
+
+TEST(FilteredRE2Test, NegativeMinAtomLen) {
+  FilterTestVars v(-1);
+  int id;
+  ASSERT_EQ(RE2::NoError, v.f.Add("foobar", v.opts, &id));
+  ASSERT_EQ(0, id);
+  v.f.Compile(&v.atoms);
+  ASSERT_EQ(size_t{1}, v.atoms.size());
+  EXPECT_EQ("foobar", v.atoms[0]);
+}
+
+TEST(FilteredRE2Test, PrintPrefilterNullAndOutOfRange) {
+  PrefilterTree tree;
+  RE2 unfiltered(".*", RE2::DefaultOptions);
+  ASSERT_TRUE(unfiltered.ok());
+  tree.Add(Prefilter::FromRE2(&unfiltered));
+  std::vector<std::string> atoms;
+  tree.Compile(&atoms);
+
+  // Unfiltered regexp has a NULL prefilter node; out-of-range ids must not OOB.
+  tree.PrintPrefilter(0);
+  tree.PrintPrefilter(-1);
+  tree.PrintPrefilter(1);
+  tree.PrintPrefilter(100);
 }
 
 }  //  namespace re2
