@@ -232,4 +232,30 @@ TEST(Set, MoveSemantics) {
   ASSERT_EQ(s1.Match("abc bar2 xyz", NULL), false);
 }
 
+TEST(Set, ManyMatchStateBudget) {
+  RE2::Options opts;
+  opts.set_max_mem(64 << 10);  // 64 KiB
+  bool compiled_any = false;
+  for (int n : {1000, 1500, 1800, 2000, 2200, 2400, 2500}) {
+    RE2::Set s(opts, RE2::UNANCHORED);
+    for (int i = 0; i < n; i++) {
+      ASSERT_EQ(s.Add("z", NULL), i);
+    }
+    if (!s.Compile())
+      continue;
+    compiled_any = true;
+    // If Compile() succeeds, Match() must not hit DFATAL/OOM on match states.
+    std::vector<int> v;
+    RE2::Set::ErrorInfo err;
+    EXPECT_TRUE(s.Match("z", &v, &err)) << "n=" << n;
+    EXPECT_EQ(err.kind, RE2::Set::kNoError) << "n=" << n;
+    EXPECT_EQ(v.size(), static_cast<size_t>(n)) << "n=" << n;
+
+    EXPECT_TRUE(s.Match("zz ", &v, &err)) << "n=" << n;
+    EXPECT_EQ(err.kind, RE2::Set::kNoError) << "n=" << n;
+    EXPECT_EQ(v.size(), static_cast<size_t>(n)) << "n=" << n;
+  }
+  EXPECT_TRUE(compiled_any);
+}
+
 }  // namespace re2
