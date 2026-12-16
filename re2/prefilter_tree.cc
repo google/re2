@@ -77,41 +77,71 @@ Prefilter* PrefilterTree::CanonicalNode(NodeSet* nodes, Prefilter* node) {
   return NULL;
 }
 
-bool PrefilterTree::KeepNode(Prefilter* node) const {
-  if (node == NULL)
+bool PrefilterTree::KeepNode(Prefilter* root) const {
+  if (root == NULL)
     return false;
 
-  switch (node->op()) {
-    default:
-      ABSL_LOG(DFATAL) << "Unexpected op in KeepNode: " << node->op();
-      return false;
+  struct Frame {
+    Prefilter* node;
+    size_t next_child;
+    size_t write_idx;  // used for AND
+  };
 
-    case Prefilter::ALL:
-    case Prefilter::NONE:
-      return false;
+  std::vector<Frame> stk;
+  stk.push_back({root, 0, 0});
+  bool result = false;
 
-    case Prefilter::ATOM:
-      return node->atom().size() >= static_cast<size_t>(min_atom_len_);
+  while (!stk.empty()) {
+    Frame& f = stk.back();
+    Prefilter* node = f.node;
 
-    case Prefilter::AND: {
-      int j = 0;
+    if (node == NULL) {
+      result = false;
+      stk.pop_back();
+    } else if (node->op() == Prefilter::ALL || node->op() == Prefilter::NONE) {
+      result = false;
+      stk.pop_back();
+    } else if (node->op() == Prefilter::ATOM) {
+      result = node->atom().size() >= static_cast<size_t>(min_atom_len_);
+      stk.pop_back();
+    } else if (node->op() == Prefilter::AND) {
       std::vector<Prefilter*>* subs = node->subs();
-      for (size_t i = 0; i < subs->size(); i++)
-        if (KeepNode((*subs)[i]))
-          (*subs)[j++] = (*subs)[i];
+      if (f.next_child > 0) {
+        Prefilter* child = (*subs)[f.next_child - 1];
+        if (result)
+          (*subs)[f.write_idx++] = child;
         else
-          delete (*subs)[i];
-
-      subs->resize(j);
-      return j > 0;
+          delete child;
+      }
+      if (f.next_child < subs->size()) {
+        Prefilter* next = (*subs)[f.next_child++];
+        stk.push_back({next, 0, 0});
+        continue;
+      }
+      subs->resize(f.write_idx);
+      result = f.write_idx > 0;
+      stk.pop_back();
+    } else if (node->op() == Prefilter::OR) {
+      std::vector<Prefilter*>* subs = node->subs();
+      if (f.next_child > 0 && !result) {
+        result = false;
+        stk.pop_back();
+      } else if (f.next_child < subs->size()) {
+        Prefilter* next = (*subs)[f.next_child++];
+        stk.push_back({next, 0, 0});
+        continue;
+      } else {
+        result = true;
+        stk.pop_back();
+      }
+    } else {
+      ABSL_LOG(DFATAL) << "Unexpected op in KeepNode: " << node->op();
+      result = false;
+      stk.pop_back();
     }
-
-    case Prefilter::OR:
-      for (size_t i = 0; i < node->subs()->size(); i++)
-        if (!KeepNode((*node->subs())[i]))
-          return false;
-      return true;
   }
+
+  return result;
 }
 
 void PrefilterTree::AssignUniqueIds(NodeSet* nodes,

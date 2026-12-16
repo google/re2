@@ -33,39 +33,58 @@ Prefilter::Prefilter(Op op) {
 
 // Destroys a Prefilter.
 Prefilter::~Prefilter() {
-  if (subs_) {
-    for (size_t i = 0; i < subs_->size(); i++)
-      delete (*subs_)[i];
-    delete subs_;
-    subs_ = NULL;
+  if (subs_ == NULL)
+    return;
+  // Handle recursive destruction with an explicit stack to avoid
+  // overflowing the call stack on deeply nested Prefilter trees.
+  std::vector<Prefilter*> stk;
+  stk.swap(*subs_);
+  delete subs_;
+  subs_ = NULL;
+  while (!stk.empty()) {
+    Prefilter* p = stk.back();
+    stk.pop_back();
+    if (p == NULL)
+      continue;
+    if (p->subs_ != NULL) {
+      for (Prefilter* sub : *p->subs_)
+        stk.push_back(sub);
+      delete p->subs_;
+      p->subs_ = NULL;
+    }
+    delete p;
   }
 }
 
 // Simplify if the node is an empty Or or And.
 Prefilter* Prefilter::Simplify() {
-  if (op_ != AND && op_ != OR) {
-    return this;
+  Prefilter* p = this;
+  for (;;) {
+    if (p->op_ != AND && p->op_ != OR) {
+      return p;
+    }
+
+    // Nothing left in the AND/OR.
+    if (p->subs_->empty()) {
+      if (p->op_ == AND)
+        p->op_ = ALL;  // AND of nothing is true
+      else
+        p->op_ = NONE;  // OR of nothing is false
+
+      return p;
+    }
+
+    // Just one subnode: throw away wrapper.
+    if (p->subs_->size() == 1) {
+      Prefilter* a = (*p->subs_)[0];
+      p->subs_->clear();
+      delete p;
+      p = a;
+      continue;
+    }
+
+    return p;
   }
-
-  // Nothing left in the AND/OR.
-  if (subs_->empty()) {
-    if (op_ == AND)
-      op_ = ALL;  // AND of nothing is true
-    else
-      op_ = NONE;  // OR of nothing is false
-
-    return this;
-  }
-
-  // Just one subnode: throw away wrapper.
-  if (subs_->size() == 1) {
-    Prefilter* a = (*subs_)[0];
-    subs_->clear();
-    delete this;
-    return a->Simplify();
-  }
-
-  return this;
 }
 
 // Combines two Prefilters together to create an "op" (AND or OR).
