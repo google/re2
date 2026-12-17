@@ -9,10 +9,13 @@
 // See regexp.h for the Regexp class, which represents a regular
 // expression symbolically.
 
+#include <stddef.h>
 #include <stdint.h>
 
+#include <array>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -84,10 +87,10 @@ class Prog {
     int id(Prog* p) { return static_cast<int>(this - p->inst_.data()); }
     InstOp opcode() { return static_cast<InstOp>(out_opcode_ & 7); }
     int last() { return (out_opcode_ >> 3) & 1; }
-    int out() { return out_opcode_ >> 4; }
+    int out() { return static_cast<int>(out_opcode_ >> 4); }
     int out1() {
       ABSL_DCHECK(opcode() == kInstAlt || opcode() == kInstAltMatch);
-      return out1_;
+      return static_cast<int>(out1_);
     }
     int cap() {
       ABSL_DCHECK_EQ(opcode(), kInstCapture);
@@ -142,19 +145,27 @@ class Prog {
 
    private:
     void set_opcode(InstOp opcode) {
-      out_opcode_ = (out()<<4) | (last()<<3) | opcode;
+      out_opcode_ = (static_cast<uint32_t>(out()) << 4) |
+                    (static_cast<uint32_t>(last()) << 3) |
+                    static_cast<uint32_t>(opcode);
     }
 
     void set_last() {
-      out_opcode_ = (out()<<4) | (1<<3) | opcode();
+      out_opcode_ = (static_cast<uint32_t>(out()) << 4) |
+                    (uint32_t{1} << 3) |
+                    static_cast<uint32_t>(opcode());
     }
 
     void set_out(int out) {
-      out_opcode_ = (out<<4) | (last()<<3) | opcode();
+      out_opcode_ = (static_cast<uint32_t>(out) << 4) |
+                    (static_cast<uint32_t>(last()) << 3) |
+                    static_cast<uint32_t>(opcode());
     }
 
-    void set_out_opcode(int out, InstOp opcode) {
-      out_opcode_ = (out<<4) | (last()<<3) | opcode;
+    void set_out_opcode(uint32_t out, InstOp opcode) {
+      out_opcode_ = (out << 4) |
+                    (static_cast<uint32_t>(last()) << 3) |
+                    static_cast<uint32_t>(opcode);
     }
 
     uint32_t out_opcode_;  // 28 bits: out, 1 bit: last, 3 (low) bits: opcode
@@ -232,7 +243,13 @@ class Prog {
   bool reversed() { return reversed_; }
   void set_reversed(bool reversed) { reversed_ = reversed; }
   int list_count() { return list_count_; }
-  int inst_count(InstOp op) { return inst_count_[op]; }
+  int inst_count(InstOp op) {
+    ABSL_DCHECK_GE(op, 0);
+    ABSL_DCHECK_LT(op, kNumInst);
+    if (static_cast<unsigned int>(op) >= static_cast<unsigned int>(kNumInst))
+      return 0;
+    return inst_count_[static_cast<size_t>(op)];
+  }
   uint16_t* list_heads() { return list_heads_.data(); }
   size_t bit_state_text_max_size() { return bit_state_text_max_size_; }
   int64_t dfa_mem() { return dfa_mem_; }
@@ -249,6 +266,8 @@ class Prog {
   // Returns a pointer to the first byte or NULL if not found.
   const void* PrefixAccel(const void* data, size_t size) {
     ABSL_DCHECK(can_prefix_accel());
+    if (prefix_size_ == 0 || size < prefix_size_)
+      return NULL;
     if (prefix_foldcase_) {
       return PrefixAccel_ShiftDFA(data, size);
     } else if (prefix_size_ != 1) {
@@ -447,16 +466,12 @@ class Prog {
 
   bool prefix_foldcase_;    // whether prefix is case-insensitive
   size_t prefix_size_;      // size of prefix (0 if no prefix)
-  union {
-    uint64_t* prefix_dfa_;  // "Shift DFA" for prefix
-    struct {
-      int prefix_front_;    // first byte of prefix
-      int prefix_back_;     // last byte of prefix
-    };
-  };
+  std::unique_ptr<std::array<uint64_t, 256>> prefix_dfa_;  // "Shift DFA"
+  int prefix_front_ = 0;    // first byte of prefix
+  int prefix_back_ = 0;     // last byte of prefix
 
-  int list_count_;                  // count of lists (see above)
-  int inst_count_[kNumInst];        // count of instructions by opcode
+  int list_count_;                        // count of lists (see above)
+  std::array<int, kNumInst> inst_count_{};  // count of instructions by opcode
   PODArray<uint16_t> list_heads_;   // sparse array enumerating list heads
                                     // not populated if size_ is overly large
   size_t bit_state_text_max_size_;  // upper bound (inclusive) on text.size()
@@ -468,7 +483,7 @@ class Prog {
   DFA* dfa_first_;          // DFA cached for kFirstMatch/kManyMatch
   DFA* dfa_longest_;        // DFA cached for kLongestMatch/kFullMatch
 
-  uint8_t bytemap_[256];    // map from input bytes to byte classes
+  uint8_t bytemap_[256]{};  // map from input bytes to byte classes
 
   absl::once_flag dfa_first_once_;
   absl::once_flag dfa_longest_once_;
@@ -485,7 +500,7 @@ static inline const char* BeginPtr(absl::string_view s) {
   return s.data();
 }
 static inline const char* EndPtr(absl::string_view s) {
-  return s.data() + s.size();
+  return s.substr(s.size()).data();
 }
 
 }  // namespace re2
