@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -36,6 +37,7 @@
 #include "absl/log/absl_log.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "re2/pod_array.h"
 #include "re2/prog.h"
 #include "re2/regexp.h"
@@ -58,12 +60,12 @@ class NFA {
   //     at the chosen start point.  Otherwise returns the so-called
   //     left-biased match, the one traditional backtracking engines
   //     (like Perl and PCRE) find.
-  // Records submatch boundaries in submatch[1..nsubmatch-1].
+  // Records submatch boundaries in the supplied span.
   // Submatch[0] is the entire match.  When there is a choice in
   // which text matches each subexpression, the submatch boundaries
   // are chosen to match what a backtracking implementation would choose.
   bool Search(absl::string_view text, absl::string_view context, bool anchored,
-              bool longest, absl::string_view* submatch, int nsubmatch);
+              bool longest, absl::Span<absl::string_view> submatch);
 
  private:
   struct Thread {
@@ -447,8 +449,8 @@ std::string NFA::FormatCapture(const char** capture) {
 }
 
 bool NFA::Search(absl::string_view text, absl::string_view context,
-                 bool anchored, bool longest, absl::string_view* submatch,
-                 int nsubmatch) {
+                 bool anchored, bool longest,
+                 absl::Span<absl::string_view> submatch) {
   if (start_ == 0)
     return false;
 
@@ -471,16 +473,14 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
     endmatch_ = true;
   }
 
-  if (nsubmatch < 0) {
-    ABSL_LOG(DFATAL) << "Bad args: nsubmatch=" << nsubmatch;
+  if (submatch.size() > std::numeric_limits<int>::max() / 2)
     return false;
-  }
 
   // Save search parameters.
-  ncapture_ = 2*nsubmatch;
+  ncapture_ = 2 * static_cast<int>(submatch.size());
   longest_ = longest;
 
-  if (nsubmatch == 0) {
+  if (submatch.empty()) {
     // We need to maintain match[0], both to distinguish the
     // longest match (if longest is true) and also to tell
     // whether we've seen any matches at all.
@@ -616,7 +616,7 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
   }
 
   if (matched_) {
-    for (int i = 0; i < nsubmatch; i++)
+    for (size_t i = 0; i < submatch.size(); i++)
       submatch[i] = absl::string_view(
           match_[2 * i],
           static_cast<size_t>(match_[2 * i + 1] - match_[2 * i]));
@@ -630,8 +630,8 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
 }
 
 bool Prog::SearchNFA(absl::string_view text, absl::string_view context,
-                     Anchor anchor, MatchKind kind, absl::string_view* match,
-                     int nmatch) {
+                     Anchor anchor, MatchKind kind,
+                     absl::Span<absl::string_view> match) {
   if (ExtraDebug)
     Dump();
 
@@ -639,12 +639,11 @@ bool Prog::SearchNFA(absl::string_view text, absl::string_view context,
   absl::string_view sp;
   if (kind == kFullMatch) {
     anchor = kAnchored;
-    if (nmatch == 0) {
-      match = &sp;
-      nmatch = 1;
-    }
+    if (match.empty())
+      match = absl::MakeSpan(&sp, 1);
   }
-  if (!nfa.Search(text, context, anchor == kAnchored, kind != kFirstMatch, match, nmatch))
+  if (!nfa.Search(text, context, anchor == kAnchored, kind != kFirstMatch,
+                  match))
     return false;
   if (kind == kFullMatch && EndPtr(match[0]) != EndPtr(text))
     return false;

@@ -21,6 +21,7 @@
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "re2/pod_array.h"
 #include "re2/re2.h"
 #include "re2/sparse_array.h"
@@ -296,7 +297,7 @@ class Prog {
   // in text, which is in the larger context (used for ^ $ \b etc).
   // Anchor and kind control the kind of search.
   // Returns true if match found, false if not.
-  // If match found, fills match[0..nmatch-1] with submatch info.
+  // If match found, fills the supplied span with submatch info.
   // match[0] is overall match, match[1] is first set of parens, etc.
   // If a particular submatch is not matched during the regexp match,
   // it is set to NULL.
@@ -308,8 +309,8 @@ class Prog {
 
   // Search using NFA: can find submatches but kind of slow.
   bool SearchNFA(absl::string_view text, absl::string_view context,
-                 Anchor anchor, MatchKind kind, absl::string_view* match,
-                 int nmatch);
+                 Anchor anchor, MatchKind kind,
+                 absl::Span<absl::string_view> match);
 
   // Search using DFA: much faster than NFA but only finds
   // end of match and can use a lot more memory.
@@ -349,15 +350,15 @@ class Prog {
   // for those expressions.
   bool IsOnePass();
   bool SearchOnePass(absl::string_view text, absl::string_view context,
-                     Anchor anchor, MatchKind kind, absl::string_view* match,
-                     int nmatch);
+                     Anchor anchor, MatchKind kind,
+                     absl::Span<absl::string_view> match);
 
   // Bit-state backtracking.  Fast on small cases but uses memory
   // proportional to the product of the list count and the text size.
   bool CanBitState() { return list_heads_.data() != NULL; }
   bool SearchBitState(absl::string_view text, absl::string_view context,
-                      Anchor anchor, MatchKind kind, absl::string_view* match,
-                      int nmatch);
+                      Anchor anchor, MatchKind kind,
+                      absl::Span<absl::string_view> match);
 
   static const int kMaxOnePassCapture = 5;  // $0 through $4
 

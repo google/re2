@@ -17,6 +17,24 @@
 
 namespace re2 {
 
+TEST(Prog, OnePassCaptureLimit) {
+  Regexp* re = Regexp::Parse("(a)(b)(c)(d)", Regexp::LikePerl, nullptr);
+  ASSERT_NE(re, nullptr);
+  Prog* prog = re->CompileToProg(0);
+  re->Decref();
+  ASSERT_NE(prog, nullptr);
+  EXPECT_TRUE(prog->IsOnePass());
+
+  absl::string_view slots[Prog::kMaxOnePassCapture];
+  EXPECT_TRUE(prog->SearchOnePass("abcd", {}, Prog::kAnchored,
+                                  Prog::kFullMatch, slots));
+  EXPECT_EQ(slots[4], "d");
+  absl::string_view extra[Prog::kMaxOnePassCapture + 1];
+  EXPECT_FALSE(prog->SearchOnePass("abcd", {}, Prog::kAnchored,
+                                   Prog::kFullMatch, extra));
+  delete prog;
+}
+
 // Simple input/output tests checking that
 // the regexp compiles to the expected code.
 // These are just to sanity check the basic implementation.

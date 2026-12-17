@@ -1458,6 +1458,33 @@ TEST(RE2, LazyRE2) {
   EXPECT_EQ(RE2::Options::EncodingLatin1, b->options().encoding());
 }
 
+TEST(RE2, InvalidSubmatchRange) {
+  RE2 re("abc");
+  absl::string_view slot = "unchanged";
+  EXPECT_FALSE(re.Match("abc", 0, 3, RE2::ANCHOR_BOTH, &slot, -1));
+  EXPECT_FALSE(re.Match("abc", 0, 3, RE2::ANCHOR_BOTH, nullptr, 1));
+  EXPECT_EQ(slot, "unchanged");
+}
+
+TEST(RE2, SubmatchOutputRange) {
+  RE2 re("prefix(a)(b)");
+  absl::string_view text = "prefixab";
+  EXPECT_TRUE(re.Match(text, 0, text.size(), RE2::ANCHOR_BOTH, nullptr, 0));
+
+  absl::string_view slots[] = {"left", "first", "second", "right"};
+  ASSERT_TRUE(re.Match(text, 0, text.size(), RE2::ANCHOR_BOTH, slots + 1, 2));
+  EXPECT_EQ(slots[0], "left");
+  EXPECT_EQ(slots[1], text);
+  EXPECT_EQ(slots[2], "a");
+  EXPECT_EQ(slots[3], "right");
+
+  ASSERT_TRUE(re.Match(text, 0, text.size(), RE2::ANCHOR_BOTH, slots, 4));
+  EXPECT_EQ(slots[0], text);
+  EXPECT_EQ(slots[1], "a");
+  EXPECT_EQ(slots[2], "b");
+  EXPECT_EQ(slots[3].data(), nullptr);
+}
+
 // Bug reported by saito. 2009/02/17
 TEST(RE2, NullVsEmptyString) {
   RE2 re(".*");

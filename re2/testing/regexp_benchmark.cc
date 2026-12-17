@@ -44,7 +44,7 @@ void Test() {
   const char* text = "650-253-0001";
   absl::string_view sp[4];
   ABSL_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored, Prog::kFullMatch,
-                                 sp, 4));
+                                 sp));
   ABSL_CHECK_EQ(sp[0], "650-253-0001");
   ABSL_CHECK_EQ(sp[1], "650");
   ABSL_CHECK_EQ(sp[2], "253");
@@ -78,7 +78,7 @@ void MemoryUsage() {
 
     absl::string_view sp[4];
     ABSL_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored,
-                                   Prog::kFullMatch, sp, 4));
+                                   Prog::kFullMatch, sp));
     absl::FPrintF(stderr, "Search: %7d bytes (peak=%d)\n",
                   mc.HeapGrowth(), mc.PeakHeapGrowth());
     delete prog;
@@ -889,7 +889,7 @@ void SearchNFA(benchmark::State& state, const char* regexp,
     Prog* prog = re->CompileToProg(0);
     ABSL_CHECK(prog);
     ABSL_CHECK_EQ(prog->SearchNFA(text, absl::string_view(), anchor,
-                                  Prog::kFirstMatch, NULL, 0),
+                                  Prog::kFirstMatch, {}),
                   expect_match);
     delete prog;
     re->Decref();
@@ -906,7 +906,7 @@ void SearchOnePass(benchmark::State& state, const char* regexp,
     ABSL_CHECK(prog);
     ABSL_CHECK(prog->IsOnePass());
     ABSL_CHECK_EQ(
-        prog->SearchOnePass(text, text, anchor, Prog::kFirstMatch, NULL, 0),
+        prog->SearchOnePass(text, text, anchor, Prog::kFirstMatch, {}),
         expect_match);
     delete prog;
     re->Decref();
@@ -923,7 +923,7 @@ void SearchBitState(benchmark::State& state, const char* regexp,
     ABSL_CHECK(prog);
     ABSL_CHECK(prog->CanBitState());
     ABSL_CHECK_EQ(
-        prog->SearchBitState(text, text, anchor, Prog::kFirstMatch, NULL, 0),
+        prog->SearchBitState(text, text, anchor, Prog::kFirstMatch, {}),
         expect_match);
     delete prog;
     re->Decref();
@@ -1025,7 +1025,7 @@ void SearchCachedNFA(benchmark::State& state, const char* regexp,
   Prog* prog = GetCachedProg(regexp);
   for (auto _ : state) {
     ABSL_CHECK_EQ(prog->SearchNFA(text, absl::string_view(), anchor,
-                             Prog::kFirstMatch, NULL, 0),
+                             Prog::kFirstMatch, {}),
              expect_match);
   }
 }
@@ -1037,7 +1037,7 @@ void SearchCachedOnePass(benchmark::State& state, const char* regexp,
   ABSL_CHECK(prog->IsOnePass());
   for (auto _ : state) {
     ABSL_CHECK_EQ(
-        prog->SearchOnePass(text, text, anchor, Prog::kFirstMatch, NULL, 0),
+        prog->SearchOnePass(text, text, anchor, Prog::kFirstMatch, {}),
         expect_match);
   }
 }
@@ -1049,7 +1049,7 @@ void SearchCachedBitState(benchmark::State& state, const char* regexp,
   ABSL_CHECK(prog->CanBitState());
   for (auto _ : state) {
     ABSL_CHECK_EQ(
-        prog->SearchBitState(text, text, anchor, Prog::kFirstMatch, NULL, 0),
+        prog->SearchBitState(text, text, anchor, Prog::kFirstMatch, {}),
         expect_match);
   }
 }
@@ -1092,7 +1092,7 @@ void Parse3NFA(benchmark::State& state, const char* regexp,
     ABSL_CHECK(prog);
     absl::string_view sp[4];  // 4 because sp[0] is whole match.
     ABSL_CHECK(prog->SearchNFA(text, absl::string_view(), Prog::kAnchored,
-                          Prog::kFullMatch, sp, 4));
+                          Prog::kFullMatch, sp));
     delete prog;
     re->Decref();
   }
@@ -1108,7 +1108,7 @@ void Parse3OnePass(benchmark::State& state, const char* regexp,
     ABSL_CHECK(prog->IsOnePass());
     absl::string_view sp[4];  // 4 because sp[0] is whole match.
     ABSL_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored,
-                                   Prog::kFullMatch, sp, 4));
+                                   Prog::kFullMatch, sp));
     delete prog;
     re->Decref();
   }
@@ -1124,7 +1124,7 @@ void Parse3BitState(benchmark::State& state, const char* regexp,
     ABSL_CHECK(prog->CanBitState());
     absl::string_view sp[4];  // 4 because sp[0] is whole match.
     ABSL_CHECK(prog->SearchBitState(text, text, Prog::kAnchored,
-                                    Prog::kFullMatch, sp, 4));
+                                    Prog::kFullMatch, sp));
     delete prog;
     re->Decref();
   }
@@ -1171,7 +1171,7 @@ void Parse3CachedNFA(benchmark::State& state, const char* regexp,
   absl::string_view sp[4];  // 4 because sp[0] is whole match.
   for (auto _ : state) {
     ABSL_CHECK(prog->SearchNFA(text, absl::string_view(), Prog::kAnchored,
-                          Prog::kFullMatch, sp, 4));
+                          Prog::kFullMatch, sp));
   }
 }
 
@@ -1182,7 +1182,7 @@ void Parse3CachedOnePass(benchmark::State& state, const char* regexp,
   absl::string_view sp[4];  // 4 because sp[0] is whole match.
   for (auto _ : state) {
     ABSL_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored,
-                                   Prog::kFullMatch, sp, 4));
+                                   Prog::kFullMatch, sp));
   }
 }
 
@@ -1193,7 +1193,7 @@ void Parse3CachedBitState(benchmark::State& state, const char* regexp,
   absl::string_view sp[4];  // 4 because sp[0] is whole match.
   for (auto _ : state) {
     ABSL_CHECK(prog->SearchBitState(text, text, Prog::kAnchored,
-                                    Prog::kFullMatch, sp, 4));
+                                    Prog::kFullMatch, sp));
   }
 }
 
@@ -1237,7 +1237,7 @@ void Parse1NFA(benchmark::State& state, const char* regexp,
     ABSL_CHECK(prog);
     absl::string_view sp[2];  // 2 because sp[0] is whole match.
     ABSL_CHECK(prog->SearchNFA(text, absl::string_view(), Prog::kAnchored,
-                               Prog::kFullMatch, sp, 2));
+                               Prog::kFullMatch, sp));
     delete prog;
     re->Decref();
   }
@@ -1253,7 +1253,7 @@ void Parse1OnePass(benchmark::State& state, const char* regexp,
     ABSL_CHECK(prog->IsOnePass());
     absl::string_view sp[2];  // 2 because sp[0] is whole match.
     ABSL_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored,
-                                   Prog::kFullMatch, sp, 2));
+                                   Prog::kFullMatch, sp));
     delete prog;
     re->Decref();
   }
@@ -1269,7 +1269,7 @@ void Parse1BitState(benchmark::State& state, const char* regexp,
     ABSL_CHECK(prog->CanBitState());
     absl::string_view sp[2];  // 2 because sp[0] is whole match.
     ABSL_CHECK(prog->SearchBitState(text, text, Prog::kAnchored,
-                                    Prog::kFullMatch, sp, 2));
+                                    Prog::kFullMatch, sp));
     delete prog;
     re->Decref();
   }
@@ -1301,7 +1301,7 @@ void Parse1CachedNFA(benchmark::State& state, const char* regexp,
   absl::string_view sp[2];  // 2 because sp[0] is whole match.
   for (auto _ : state) {
     ABSL_CHECK(prog->SearchNFA(text, absl::string_view(), Prog::kAnchored,
-                          Prog::kFullMatch, sp, 2));
+                          Prog::kFullMatch, sp));
   }
 }
 
@@ -1312,7 +1312,7 @@ void Parse1CachedOnePass(benchmark::State& state, const char* regexp,
   absl::string_view sp[2];  // 2 because sp[0] is whole match.
   for (auto _ : state) {
     ABSL_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored,
-                                   Prog::kFullMatch, sp, 2));
+                                   Prog::kFullMatch, sp));
   }
 }
 
@@ -1323,7 +1323,7 @@ void Parse1CachedBitState(benchmark::State& state, const char* regexp,
   absl::string_view sp[2];  // 2 because sp[0] is whole match.
   for (auto _ : state) {
     ABSL_CHECK(prog->SearchBitState(text, text, Prog::kAnchored,
-                                    Prog::kFullMatch, sp, 2));
+                                    Prog::kFullMatch, sp));
   }
 }
 

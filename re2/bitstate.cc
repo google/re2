@@ -27,6 +27,7 @@
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "re2/pod_array.h"
 #include "re2/prog.h"
 #include "re2/regexp.h"
@@ -46,7 +47,7 @@ class BitState {
   // The usual Search prototype.
   // Can only call Search once per BitState.
   bool Search(absl::string_view text, absl::string_view context, bool anchored,
-              bool longest, absl::string_view* submatch, int nsubmatch);
+              bool longest, absl::Span<absl::string_view> submatch);
 
  private:
   static inline bool ShouldVisit(absl::string_view text, uint64_t* visited, uint16_t id, const char* p);
@@ -61,8 +62,7 @@ class BitState {
   bool anchored_;                // whether search is anchored at text.begin()
   bool longest_;                 // whether search wants leftmost-longest match
   bool endmatch_;                // whether match must end at text.end()
-  absl::string_view* submatch_;  // submatches to fill in
-  int nsubmatch_;                //   # of submatches to fill in
+  absl::Span<absl::string_view> submatch_;  // submatches to fill in
 
   // Search state
   static constexpr int kVisitedBits = 64;
@@ -80,8 +80,6 @@ BitState::BitState(Prog* prog)
     anchored_(false),
     longest_(false),
     endmatch_(false),
-    submatch_(NULL),
-    nsubmatch_(0),
     njob_(0) {
 }
 
@@ -252,7 +250,7 @@ bool BitState::TrySearch(int id0, const char* p0) {
 
         // We found a match.  If the caller doesn't care
         // where the match is, no point going further.
-        if (nsubmatch_ == 0)
+        if (submatch_.empty())
           return true;
 
         // Record best match so far.
@@ -262,7 +260,7 @@ bool BitState::TrySearch(int id0, const char* p0) {
         cap_[1] = p;
         if (submatch_[0].data() == NULL ||
             (longest_ && p > submatch_[0].data() + submatch_[0].size())) {
-          for (int i = 0; i < nsubmatch_; i++)
+          for (size_t i = 0; i < submatch_.size(); i++)
             submatch_[i] = absl::string_view(
                 cap_[2 * i],
                 static_cast<size_t>(cap_[2 * i + 1] - cap_[2 * i]));
@@ -293,8 +291,11 @@ bool BitState::TrySearch(int id0, const char* p0) {
 
 // Search text (within context) for prog_.
 bool BitState::Search(absl::string_view text, absl::string_view context,
-                      bool anchored, bool longest, absl::string_view* submatch,
-                      int nsubmatch) {
+                      bool anchored, bool longest,
+                      absl::Span<absl::string_view> submatch) {
+  if (submatch.size() > std::numeric_limits<int>::max() / 2)
+    return false;
+
   // Search parameters.
   text_ = text;
   context_ = context;
@@ -308,9 +309,8 @@ bool BitState::Search(absl::string_view text, absl::string_view context,
   longest_ = longest || prog_->anchor_end();
   endmatch_ = prog_->anchor_end();
   submatch_ = submatch;
-  nsubmatch_ = nsubmatch;
-  for (int i = 0; i < nsubmatch_; i++)
-    submatch_[i] = absl::string_view();
+  for (auto& slot : submatch_)
+    slot = absl::string_view();
 
   // Allocate scratch space.
   int nvisited = prog_->list_count() * static_cast<int>(text.size()+1);
@@ -318,7 +318,7 @@ bool BitState::Search(absl::string_view text, absl::string_view context,
   visited_ = PODArray<uint64_t>(nvisited);
   memset(visited_.data(), 0, nvisited*sizeof visited_[0]);
 
-  int ncap = 2*nsubmatch;
+  int ncap = 2 * static_cast<int>(submatch.size());
   if (ncap < 2)
     ncap = 2;
   cap_ = PODArray<const char*>(ncap);
@@ -362,24 +362,22 @@ bool BitState::Search(absl::string_view text, absl::string_view context,
 // Bit-state search.
 bool Prog::SearchBitState(absl::string_view text, absl::string_view context,
                           Anchor anchor, MatchKind kind,
-                          absl::string_view* match, int nmatch) {
+                          absl::Span<absl::string_view> match) {
   // If full match, we ask for an anchored longest match
   // and then check that match[0] == text.
   // So make sure match[0] exists.
   absl::string_view sp0;
   if (kind == kFullMatch) {
     anchor = kAnchored;
-    if (nmatch < 1) {
-      match = &sp0;
-      nmatch = 1;
-    }
+    if (match.empty())
+      match = absl::MakeSpan(&sp0, 1);
   }
 
   // Run the search.
   BitState b(this);
   bool anchored = anchor == kAnchored;
   bool longest = kind != kFirstMatch;
-  if (!b.Search(text, context, anchored, longest, match, nmatch))
+  if (!b.Search(text, context, anchored, longest, match))
     return false;
   if (kind == kFullMatch && EndPtr(match[0]) != EndPtr(text))
     return false;
