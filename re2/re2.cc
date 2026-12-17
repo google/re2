@@ -30,6 +30,7 @@
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "re2/prog.h"
 #include "re2/regexp.h"
 #include "re2/sparse_array.h"
@@ -667,6 +668,10 @@ bool RE2::Match(absl::string_view text,
     return false;
   }
 
+  if (nsubmatch < 0 || (nsubmatch > 0 && submatch == nullptr))
+    return false;
+  absl::Span<absl::string_view> output(submatch, nsubmatch);
+
   if (startpos > endpos || endpos > text.size()) {
     if (options_.log_errors())
       ABSL_LOG(ERROR) << "RE2: invalid startpos, endpos pair. ["
@@ -692,6 +697,7 @@ bool RE2::Match(absl::string_view text,
   int ncap = 1 + NumberOfCapturingGroups();
   if (ncap > nsubmatch)
     ncap = nsubmatch;
+  auto captures = output.first(ncap);
 
   // If the regexp is anchored explicitly, must not be in middle of text.
   if (prog_->anchor_start() && startpos != 0)
@@ -866,7 +872,7 @@ bool RE2::Match(absl::string_view text,
   if (!skipped_test && ncap <= 1) {
     // We know exactly where it matches.  That's enough.
     if (ncap == 1)
-      submatch[0] = match;
+      captures[0] = match;
   } else {
     absl::string_view subtext1;
     if (skipped_test) {
@@ -883,20 +889,20 @@ bool RE2::Match(absl::string_view text,
     }
 
     if (can_one_pass && anchor != Prog::kUnanchored) {
-      if (!prog_->SearchOnePass(subtext1, text, anchor, kind, submatch, ncap)) {
+      if (!prog_->SearchOnePass(subtext1, text, anchor, kind, captures)) {
         if (!skipped_test && options_.log_errors())
           ABSL_LOG(ERROR) << "SearchOnePass inconsistency";
         return false;
       }
     } else if (can_bit_state && subtext1.size() <= bit_state_text_max_size) {
       if (!prog_->SearchBitState(subtext1, text, anchor,
-                                 kind, submatch, ncap)) {
+                                 kind, captures)) {
         if (!skipped_test && options_.log_errors())
           ABSL_LOG(ERROR) << "SearchBitState inconsistency";
         return false;
       }
     } else {
-      if (!prog_->SearchNFA(subtext1, text, anchor, kind, submatch, ncap)) {
+      if (!prog_->SearchNFA(subtext1, text, anchor, kind, captures)) {
         if (!skipped_test && options_.log_errors())
           ABSL_LOG(ERROR) << "SearchNFA inconsistency";
         return false;
@@ -905,13 +911,13 @@ bool RE2::Match(absl::string_view text,
   }
 
   // Adjust overall match for required prefix that we stripped off.
-  if (prefixlen > 0 && nsubmatch > 0)
-    submatch[0] = absl::string_view(submatch[0].data() - prefixlen,
-                                    submatch[0].size() + prefixlen);
+  if (prefixlen > 0 && !captures.empty())
+    captures[0] = absl::string_view(captures[0].data() - prefixlen,
+                                    captures[0].size() + prefixlen);
 
   // Zero submatches that don't exist in the regexp.
-  for (int i = ncap; i < nsubmatch; i++)
-    submatch[i] = absl::string_view();
+  for (auto& slot : output.subspan(ncap))
+    slot = absl::string_view();
   return true;
 }
 

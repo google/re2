@@ -63,6 +63,7 @@
 #include "absl/log/absl_log.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "re2/pod_array.h"
 #include "re2/prog.h"
 #include "re2/sparse_set.h"
@@ -215,15 +216,18 @@ static inline OneState* IndexToNode(uint8_t* nodes, int statesize,
 
 bool Prog::SearchOnePass(absl::string_view text, absl::string_view context,
                          Anchor anchor, MatchKind kind,
-                         absl::string_view* match, int nmatch) {
+                         absl::Span<absl::string_view> match) {
   if (anchor != kAnchored && kind != kFullMatch) {
     ABSL_LOG(DFATAL) << "Cannot use SearchOnePass for unanchored matches.";
     return false;
   }
 
+  if (match.size() > kMaxOnePassCapture)
+    return false;
+
   // Make sure we have at least cap[1],
   // because we use it to tell if we matched.
-  int ncap = 2*nmatch;
+  int ncap = 2 * static_cast<int>(match.size());
   if (ncap < 2)
     ncap = 2;
 
@@ -298,9 +302,9 @@ bool Prog::SearchOnePass(absl::string_view text, absl::string_view context,
 
     // Finally, the match conditions must be satisfied.
     if ((matchcond & kEmptyAllFlags) == 0 || Satisfy(matchcond, context, p)) {
-      for (int i = 2; i < 2*nmatch; i++)
+      for (int i = 2; i < ncap; i++)
         matchcap[i] = cap[i];
-      if (nmatch > 1 && (matchcond & kCapMask))
+      if (match.size() > 1 && (matchcond & kCapMask))
         ApplyCaptures(matchcond, p, matchcap, ncap);
       matchcap[1] = p;
       matched = true;
@@ -317,7 +321,7 @@ bool Prog::SearchOnePass(absl::string_view text, absl::string_view context,
   skipmatch:
     if (state == NULL)
       goto done;
-    if ((cond & kCapMask) && nmatch > 1)
+    if ((cond & kCapMask) && match.size() > 1)
       ApplyCaptures(cond, p, cap, ncap);
   }
 
@@ -326,7 +330,7 @@ bool Prog::SearchOnePass(absl::string_view text, absl::string_view context,
     uint32_t matchcond = state->matchcond;
     if (matchcond != kImpossible &&
         ((matchcond & kEmptyAllFlags) == 0 || Satisfy(matchcond, context, p))) {
-      if (nmatch > 1 && (matchcond & kCapMask))
+      if (match.size() > 1 && (matchcond & kCapMask))
         ApplyCaptures(matchcond, p, cap, ncap);
       for (int i = 2; i < ncap; i++)
         matchcap[i] = cap[i];
@@ -338,7 +342,7 @@ bool Prog::SearchOnePass(absl::string_view text, absl::string_view context,
 done:
   if (!matched)
     return false;
-  for (int i = 0; i < nmatch; i++)
+  for (size_t i = 0; i < match.size(); i++)
     match[i] = absl::string_view(
         matchcap[2 * i],
         static_cast<size_t>(matchcap[2 * i + 1] - matchcap[2 * i]));

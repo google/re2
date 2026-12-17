@@ -19,6 +19,7 @@
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "re2/prog.h"
 #include "re2/re2.h"
 #include "re2/regexp.h"
@@ -318,6 +319,7 @@ void TestInstance::RunSearch(Engine type, absl::string_view orig_text,
   int nsubmatch = 1 + num_captures_;  // NumCaptures doesn't count $0
   if (nsubmatch > kMaxSubmatch)
     nsubmatch = kMaxSubmatch;
+  auto captures = absl::MakeSpan(result->submatch).first(nsubmatch);
 
   absl::string_view text = orig_text;
   absl::string_view context = orig_context;
@@ -343,8 +345,7 @@ void TestInstance::RunSearch(Engine type, absl::string_view orig_text,
         break;
       }
       result->matched =
-        prog_->SearchNFA(text, context, anchor, kind_,
-                        result->submatch, nsubmatch);
+          prog_->SearchNFA(text, context, anchor, kind_, captures);
       result->have_submatch = true;
       break;
 
@@ -389,8 +390,8 @@ void TestInstance::RunSearch(Engine type, absl::string_view orig_text,
         result->skipped = true;
         break;
       }
-      result->matched = prog_->SearchOnePass(text, context, anchor, kind_,
-                                      result->submatch, nsubmatch);
+      result->matched =
+          prog_->SearchOnePass(text, context, anchor, kind_, captures);
       result->have_submatch = true;
       break;
 
@@ -400,8 +401,8 @@ void TestInstance::RunSearch(Engine type, absl::string_view orig_text,
         result->skipped = true;
         break;
       }
-      result->matched = prog_->SearchBitState(text, context, anchor, kind_,
-                                              result->submatch, nsubmatch);
+      result->matched =
+          prog_->SearchBitState(text, context, anchor, kind_, captures);
       result->have_submatch = true;
       break;
 
