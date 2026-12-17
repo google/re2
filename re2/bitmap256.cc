@@ -4,6 +4,7 @@
 
 #include "re2/bitmap256.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "absl/log/absl_check.h"
@@ -13,12 +14,15 @@ namespace re2 {
 int Bitmap256::FindNextSetBit(int c) const {
   ABSL_DCHECK_GE(c, 0);
   ABSL_DCHECK_LE(c, 255);
+  if (static_cast<unsigned int>(c) >= 256)
+    return -1;
 
   // Check the word that contains the bit. Mask out any lower bits.
-  int i = c / 64;
-  uint64_t word = words_[i] & (~uint64_t{0} << (c % 64));
+  size_t i = static_cast<size_t>(c) / 64;
+  unsigned int bit = static_cast<unsigned int>(c) % 64;
+  uint64_t word = words_[i] & (~uint64_t{0} << bit);
   if (word != 0)
-    return (i * 64) + FindLSBSet(word);
+    return static_cast<int>(i * 64) + FindLSBSet(word);
 
   // Check any following words.
   i++;

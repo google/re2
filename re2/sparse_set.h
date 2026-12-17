@@ -48,12 +48,12 @@
 // See sparse_array.h for implementation details.
 
 #include <assert.h>
+#include <stddef.h>
 #include <stdint.h>
 
-#include <algorithm>
-#include <memory>
 #include <utility>
 
+#include "absl/types/span.h"
 #include "re2/pod_array.h"
 
 // Doing this simplifies the logic below.
@@ -87,19 +87,29 @@ class SparseSetT {
     return size_ == 0;
   }
 
+  // Return a bounds-checked span over the active entries in the set.
+  absl::Span<int> span() {
+    DebugCheckInvariants();
+    return absl::MakeSpan(dense_.data(), static_cast<size_t>(size_));
+  }
+  absl::Span<const int> span() const {
+    DebugCheckInvariants();
+    return absl::MakeConstSpan(dense_.data(), static_cast<size_t>(size_));
+  }
+
   // Iterate over the set.
   iterator begin() {
     return dense_.data();
   }
   iterator end() {
-    return dense_.data() + size_;
+    return span().end();
   }
 
   const_iterator begin() const {
     return dense_.data();
   }
   const_iterator end() const {
-    return dense_.data() + size_;
+    return span().end();
   }
 
   // Change the maximum size of the set.
@@ -151,15 +161,14 @@ class SparseSetT {
       // dereferencing an invalid pointer.
       return begin();
     }
-    if (!allow_existing) {
+    if (!allow_existing || !contains(i)) {
       assert(!contains(i));
+      if (size_ >= max_size())
+        return begin();
       create_index(i);
-    } else {
-      if (!contains(i))
-        create_index(i);
     }
     DebugCheckInvariants();
-    return dense_.data() + sparse_[i];
+    return &dense_[sparse_[i]];
   }
 
   // Add the index i to the set.
@@ -173,14 +182,19 @@ class SparseSetT {
   // and at the beginning and end of all public non-const member functions.
   void DebugCheckInvariants() const;
 
-  // Initializes memory for elements [min, max).
-  void MaybeInitializeMemory(int min, int max) {
+  // Initializes memory for all elements of sparse.
+  static void MaybeInitializeMemory(PODArray<int>* sparse) {
 #if __has_feature(memory_sanitizer)
-    __msan_unpoison(sparse_.data() + min, (max - min) * sizeof sparse_[0]);
-#elif defined(RE2_ON_VALGRIND)
-    for (int i = min; i < max; i++) {
-      sparse_[i] = 0xababababU;
+    if (sparse->data() != nullptr) {
+      __msan_unpoison(sparse->data(),
+                      static_cast<size_t>(sparse->size()) * sizeof(int));
     }
+#elif defined(RE2_ON_VALGRIND)
+    for (int i = 0; i < sparse->size(); i++) {
+      (*sparse)[i] = static_cast<int>(0xababababU);
+    }
+#else
+    (void)sparse;
 #endif
   }
 
@@ -197,20 +211,21 @@ SparseSetT<Value>::SparseSetT() = default;
 template<typename Value>
 void SparseSetT<Value>::resize(int new_max_size) {
   DebugCheckInvariants();
+  if (new_max_size < 0)
+    new_max_size = 0;
   if (new_max_size > max_size()) {
-    const int old_max_size = max_size();
-
-    // Construct these first for exception safety.
+    // Construct and populate these first for strong exception safety.
     PODArray<int> a(new_max_size);
     PODArray<int> b(new_max_size);
+    MaybeInitializeMemory(&a);
 
-    std::copy_n(sparse_.data(), old_max_size, a.data());
-    std::copy_n(dense_.data(), old_max_size, b.data());
+    for (int i = 0; i < size_; ++i) {
+      b[i] = dense_[i];
+      a[b[i]] = i;
+    }
 
     sparse_ = std::move(a);
     dense_ = std::move(b);
-
-    MaybeInitializeMemory(old_max_size, new_max_size);
   }
   if (size_ > new_max_size)
     size_ = new_max_size;
@@ -226,7 +241,7 @@ bool SparseSetT<Value>::contains(int i) const {
     return false;
   }
   // Unsigned comparison avoids checking sparse_[i] < 0.
-  return (uint32_t)sparse_[i] < (uint32_t)size_ &&
+  return static_cast<uint32_t>(sparse_[i]) < static_cast<uint32_t>(size_) &&
          dense_[sparse_[i]] == i;
 }
 
@@ -239,9 +254,13 @@ void SparseSetT<Value>::create_index(int i) {
   size_++;
 }
 
-template<typename Value> SparseSetT<Value>::SparseSetT(int max_size) :
-    sparse_(max_size), dense_(max_size) {
-  MaybeInitializeMemory(size_, max_size);
+template<typename Value>
+SparseSetT<Value>::SparseSetT(int max_size) {
+  if (max_size > 0) {
+    sparse_ = PODArray<int>(max_size);
+    dense_ = PODArray<int>(max_size);
+    MaybeInitializeMemory(&sparse_);
+  }
   DebugCheckInvariants();
 }
 
