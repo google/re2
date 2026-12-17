@@ -232,4 +232,20 @@ TEST(Set, MoveSemantics) {
   ASSERT_EQ(s1.Match("abc bar2 xyz", NULL), false);
 }
 
+TEST(Set, ErrorAliasesPattern) {
+  std::string s(100, 'a');
+  s[0] = '(';
+  s.shrink_to_fit();
+
+  RE2::Set set(RE2::DefaultOptions, RE2::UNANCHORED);
+  EXPECT_EQ(set.Add(s, &s), -1);
+  EXPECT_FALSE(s.empty());
+
+  std::string s2(100, 'a');
+  s2[1] = '(';
+  s2.shrink_to_fit();
+  EXPECT_EQ(set.Add(absl::string_view(s2).substr(1), &s2), -1);
+  EXPECT_FALSE(s2.empty());
+}
+
 }  // namespace re2
