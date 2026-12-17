@@ -21,13 +21,16 @@
 #include <string.h>
 
 #include <algorithm>
+#include <array>
 #include <string>
 #include <vector>
 
 #include "absl/base/macros.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/absl_log.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "re2/pod_array.h"
 #include "re2/regexp.h"
 #include "re2/unicode_casefold.h"
@@ -268,27 +271,29 @@ bool Regexp::ParseState::PushRegexp(Regexp* re) {
 // If there isn't one, returns the CaseFold* with smallest f->lo bigger than r.
 // If there isn't one, returns NULL.
 const CaseFold* LookupCaseFold(const CaseFold* f, int n, Rune r) {
-  const CaseFold* ef = f + n;
+  if (n <= 0)
+    return NULL;
+  absl::Span<const CaseFold> span(f, static_cast<size_t>(n));
+  size_t lo = 0;
+  size_t hi = span.size();
 
   // Binary search for entry containing r.
-  while (n > 0) {
-    int m = n/2;
-    if (f[m].lo <= r && r <= f[m].hi)
-      return &f[m];
-    if (r < f[m].lo) {
-      n = m;
+  while (lo < hi) {
+    size_t m = lo + (hi - lo) / 2;
+    if (span[m].lo <= r && r <= span[m].hi)
+      return &span[m];
+    if (r < span[m].lo) {
+      hi = m;
     } else {
-      f += m+1;
-      n -= m+1;
+      lo = m + 1;
     }
   }
 
-  // There is no entry that contains r, but f points
-  // where it would have been.  Unless f points at
-  // the end of the array, it points at the next entry
-  // after r.
-  if (f < ef)
-    return f;
+  // There is no entry that contains r, but lo is the index
+  // where it would have been.  Unless lo is at the end of the
+  // array, span[lo] is the next entry after r.
+  if (lo < span.size())
+    return &span[lo];
 
   // No entry contains r; no entry contains runes > r.
   return NULL;
@@ -568,9 +573,10 @@ int RepetitionWalker::PreVisit(Regexp* re, int parent_arg, bool* stop) {
 int RepetitionWalker::PostVisit(Regexp* re, int parent_arg, int pre_arg,
                                 int* child_args, int nchild_args) {
   int arg = pre_arg;
-  for (int i = 0; i < nchild_args; i++) {
-    if (child_args[i] < arg) {
-      arg = child_args[i];
+  size_t n = nchild_args > 0 ? static_cast<size_t>(nchild_args) : 0;
+  for (int child_arg : absl::MakeConstSpan(child_args, n)) {
+    if (child_arg < arg) {
+      arg = child_arg;
     }
   }
   return arg;
@@ -762,19 +768,36 @@ Regexp* Regexp::LeadingRegexp(Regexp* re) {
 }
 
 // Removes LeadingRegexp(re) from re and returns what's left.
-// Consumes the reference to re and may edit it in place.
+// Consumes the reference to re and edits in place only when re is
+// exclusively owned (ref_ == 1).
 // If caller wants to hold on to LeadingRegexp(re),
 // must have already Incref'ed it.
 Regexp* Regexp::RemoveLeadingRegexp(Regexp* re) {
   if (re->op() == kRegexpEmptyMatch)
     return re;
   if (re->op() == kRegexpConcat && re->nsub() >= 2) {
-    Regexp** sub = re->sub();
+    absl::Span<Regexp*> sub = re->sub_span();
     if (sub[0]->op() == kRegexpEmptyMatch)
       return re;
+    if (re->ref_ > 1) {
+      // Shared node: copy-on-write to preserve logical immutability.
+      if (sub.size() == 2) {
+        Regexp* nre = sub[1]->Incref();
+        re->Decref();
+        return nre;
+      }
+      int new_nsub = static_cast<int>(sub.size() - 1);
+      Regexp* nre = new Regexp(kRegexpConcat, re->parse_flags());
+      nre->AllocSub(new_nsub);
+      absl::Span<Regexp*> nsub = nre->sub_span();
+      for (size_t i = 0; i < nsub.size(); i++)
+        nsub[i] = sub[i + 1]->Incref();
+      re->Decref();
+      return nre;
+    }
     sub[0]->Decref();
     sub[0] = NULL;
-    if (re->nsub() == 2) {
+    if (sub.size() == 2) {
       // Collapse concatenation to single regexp.
       Regexp* nre = sub[1];
       sub[1] = NULL;
@@ -782,8 +805,9 @@ Regexp* Regexp::RemoveLeadingRegexp(Regexp* re) {
       return nre;
     }
     // 3 or more -> 2 or more.
+    absl::Span<Regexp*> tail = sub.subspan(1);
+    std::copy(tail.begin(), tail.end(), sub.begin());
     re->nsub_--;
-    memmove(sub, sub + 1, re->nsub_ * sizeof sub[0]);
     return re;
   }
   Regexp::ParseFlags pf = re->parse_flags();
@@ -792,10 +816,10 @@ Regexp* Regexp::RemoveLeadingRegexp(Regexp* re) {
 }
 
 // Returns the leading string that re starts with.
-// The returned Rune* points into a piece of re,
+// The returned span points into a piece of re,
 // so it must not be used after the caller calls re->Decref().
-Rune* Regexp::LeadingString(Regexp* re, int* nrune,
-                            Regexp::ParseFlags* flags) {
+absl::Span<const Rune> Regexp::LeadingString(Regexp* re,
+                                             Regexp::ParseFlags* flags) {
   while (re->op() == kRegexpConcat && re->nsub() > 0)
     re = re->sub()[0];
 
@@ -803,92 +827,157 @@ Rune* Regexp::LeadingString(Regexp* re, int* nrune,
                                            (Regexp::FoldCase | Regexp::Latin1));
 
   if (re->op() == kRegexpLiteral) {
-    *nrune = 1;
-    return &re->rune_;
+    return absl::MakeConstSpan(&re->rune_, 1);
   }
 
   if (re->op() == kRegexpLiteralString) {
-    *nrune = re->nrunes_;
-    return re->runes_;
+    return re->runes_span();
   }
 
-  *nrune = 0;
-  return NULL;
+  return {};
 }
 
-// Removes the first n leading runes from the beginning of re.
-// Edits re in place.
-void Regexp::RemoveLeadingString(Regexp* re, int n) {
+// Removes the first n leading runes from the beginning of re and returns
+// the remainder.  Consumes the reference to re and edits in place only when
+// nodes along the modified path are exclusively owned (ref_ == 1).
+Regexp* Regexp::RemoveLeadingString(Regexp* re, int n) {
+  if (n <= 0)
+    return re;
+
   // Chase down concats to find first string.
-  // For regexps generated by parser, nested concats are
-  // flattened except when doing so would overflow the 16-bit
-  // limit on the size of a concatenation, so we should never
-  // see more than two here.
-  Regexp* stk[4];
-  size_t d = 0;
-  while (re->op() == kRegexpConcat) {
-    if (d < ABSL_ARRAYSIZE(stk))
-      stk[d++] = re;
-    re = re->sub()[0];
+  absl::InlinedVector<Regexp*, 4> stk;
+  Regexp* cur = re;
+  bool path_unique = (cur->ref_ == 1);
+  while (cur->op() == kRegexpConcat && cur->nsub() > 0) {
+    stk.push_back(cur);
+    cur = cur->sub()[0];
+    if (cur->ref_ > 1)
+      path_unique = false;
   }
 
-  // Remove leading string from re.
-  if (re->op() == kRegexpLiteral) {
-    re->rune_ = 0;
-    re->op_ = kRegexpEmptyMatch;
-  } else if (re->op() == kRegexpLiteralString) {
-    if (n >= re->nrunes_) {
-      delete[] re->runes_;
-      re->runes_ = NULL;
-      re->nrunes_ = 0;
-      re->op_ = kRegexpEmptyMatch;
-    } else if (n == re->nrunes_ - 1) {
-      Rune rune = re->runes_[re->nrunes_ - 1];
-      delete[] re->runes_;
-      re->runes_ = NULL;
-      re->nrunes_ = 0;
-      re->rune_ = rune;
-      re->op_ = kRegexpLiteral;
+  if (!path_unique) {
+    // At least one node along the path is shared (ref_ > 1).
+    // Build replacement nodes without mutating any shared node in place.
+    Regexp* child = NULL;
+    if (cur->op() == kRegexpLiteral) {
+      child = new Regexp(kRegexpEmptyMatch, cur->parse_flags());
+    } else if (cur->op() == kRegexpLiteralString) {
+      absl::Span<Rune> runes = cur->runes_span();
+      if (static_cast<size_t>(n) >= runes.size()) {
+        child = new Regexp(kRegexpEmptyMatch, cur->parse_flags());
+      } else {
+        absl::Span<Rune> rem = runes.subspan(static_cast<size_t>(n));
+        child = Regexp::LiteralString(rem.data(), static_cast<int>(rem.size()),
+                                      cur->parse_flags());
+      }
     } else {
-      re->nrunes_ -= n;
-      memmove(re->runes_, re->runes_ + n, re->nrunes_ * sizeof re->runes_[0]);
+      child = cur->Incref();
+    }
+
+    for (size_t d = stk.size(); d > 0; ) {
+      Regexp* parent = stk[--d];
+      absl::Span<Regexp*> sub = parent->sub_span();
+      if (child->op() == kRegexpEmptyMatch) {
+        child->Decref();
+        if (sub.size() <= 1) {
+          ABSL_LOG(DFATAL) << "Concat of " << sub.size();
+          child = new Regexp(kRegexpEmptyMatch, parent->parse_flags());
+        } else if (sub.size() == 2) {
+          child = sub[1]->Incref();
+        } else {
+          int new_nsub = static_cast<int>(sub.size() - 1);
+          Regexp* nre = new Regexp(kRegexpConcat, parent->parse_flags());
+          nre->AllocSub(new_nsub);
+          absl::Span<Regexp*> nsub = nre->sub_span();
+          for (size_t i = 0; i < nsub.size(); i++)
+            nsub[i] = sub[i + 1]->Incref();
+          child = nre;
+        }
+      } else {
+        Regexp* nre = new Regexp(kRegexpConcat, parent->parse_flags());
+        nre->AllocSub(static_cast<int>(sub.size()));
+        absl::Span<Regexp*> nsub = nre->sub_span();
+        nsub[0] = child;
+        for (size_t i = 1; i < nsub.size(); i++)
+          nsub[i] = sub[i]->Incref();
+        child = nre;
+      }
+    }
+    re->Decref();
+    return child;
+  }
+
+  // Fast path: every node along the path has ref_ == 1, so we can edit in
+  // place without affecting any other references.
+  if (cur->op() == kRegexpLiteral) {
+    cur->rune_ = 0;
+    cur->op_ = kRegexpEmptyMatch;
+  } else if (cur->op() == kRegexpLiteralString) {
+    absl::Span<Rune> runes = cur->runes_span();
+    if (static_cast<size_t>(n) >= runes.size()) {
+      delete[] cur->runes_;
+      cur->runes_ = NULL;
+      cur->nrunes_ = 0;
+      cur->op_ = kRegexpEmptyMatch;
+    } else if (static_cast<size_t>(n) == runes.size() - 1) {
+      Rune rune = runes.back();
+      delete[] cur->runes_;
+      cur->runes_ = NULL;
+      cur->nrunes_ = 0;
+      cur->rune_ = rune;
+      cur->op_ = kRegexpLiteral;
+    } else {
+      absl::Span<Rune> rem = runes.subspan(static_cast<size_t>(n));
+      std::copy(rem.begin(), rem.end(), runes.begin());
+      cur->nrunes_ -= n;
     }
   }
 
-  // If re is now empty, concatenations might simplify too.
-  while (d > 0) {
-    re = stk[--d];
-    Regexp** sub = re->sub();
-    if (sub[0]->op() == kRegexpEmptyMatch) {
-      sub[0]->Decref();
-      sub[0] = NULL;
-      // Delete first element of concat.
-      switch (re->nsub()) {
-        case 0:
-        case 1:
-          // Impossible.
-          ABSL_LOG(DFATAL) << "Concat of " << re->nsub();
-          re->submany_ = NULL;
-          re->op_ = kRegexpEmptyMatch;
-          break;
+  // If cur is now empty, concatenations might simplify too.
+  Regexp* child = cur;
+  for (size_t d = stk.size(); d > 0; ) {
+    Regexp* parent = stk[--d];
+    absl::Span<Regexp*> sub = parent->sub_span();
+    if (child->op() != kRegexpEmptyMatch) {
+      sub[0] = child;
+      return re;
+    }
+    sub[0]->Decref();
+    sub[0] = NULL;
+    // Delete first element of concat.
+    switch (sub.size()) {
+      case 0:
+      case 1:
+        // Impossible.
+        ABSL_LOG(DFATAL) << "Concat of " << sub.size();
+        parent->submany_ = NULL;
+        parent->nsub_ = 0;
+        parent->op_ = kRegexpEmptyMatch;
+        child = parent;
+        break;
 
-        case 2: {
-          // Replace re with sub[1].
-          Regexp* old = sub[1];
-          sub[1] = NULL;
-          re->Swap(old);
-          old->Decref();
-          break;
-        }
+      case 2: {
+        // Collapse concatenation to sub[1] without swapping object storage,
+        // preserving sub[1]'s identity and reference count even if shared.
+        Regexp* sub1 = sub[1];
+        sub[1] = NULL;
+        parent->Decref();
+        child = sub1;
+        if (d > 0)
+          stk[d - 1]->sub()[0] = child;
+        break;
+      }
 
-        default:
-          // Slide down.
-          re->nsub_--;
-          memmove(sub, sub + 1, re->nsub_ * sizeof sub[0]);
-          break;
+      default: {
+        // Slide down.
+        absl::Span<Regexp*> tail = sub.subspan(1);
+        std::copy(tail.begin(), tail.end(), sub.begin());
+        parent->nsub_--;
+        return re;
       }
     }
   }
+  return child;
 }
 
 // In the context of factoring alternations, a Splice is: a factored prefix or
@@ -898,15 +987,15 @@ void Regexp::RemoveLeadingString(Regexp* re, int n) {
 // factoring that might have subsequently been performed on them. For a merged
 // character class, there are no suffixes, of course, so the field is ignored.
 struct Splice {
-  Splice(Regexp* prefix, Regexp** sub, int nsub)
+  Splice(Regexp* prefix, absl::Span<Regexp*> sub, size_t start)
       : prefix(prefix),
         sub(sub),
-        nsub(nsub),
+        start(start),
         nsuffix(-1) {}
 
   Regexp* prefix;
-  Regexp** sub;
-  int nsub;
+  absl::Span<Regexp*> sub;
+  size_t start;
   int nsuffix;
 };
 
@@ -915,13 +1004,12 @@ struct Splice {
 // of factoring; any Splices computed; and, for a factored prefix, an iterator
 // to the next Splice to be factored (i.e. in another Frame) because suffixes.
 struct Frame {
-  Frame(Regexp** sub, int nsub)
+  explicit Frame(absl::Span<Regexp*> sub)
       : sub(sub),
-        nsub(nsub),
-        round(0) {}
+        round(0),
+        spliceidx(0) {}
 
-  Regexp** sub;
-  int nsub;
+  absl::Span<Regexp*> sub;
   int round;
   std::vector<Splice> splices;
   int spliceidx;
@@ -931,13 +1019,13 @@ struct Frame {
 // (or define) Splice in regexp.h.
 class FactorAlternationImpl {
  public:
-  static void Round1(Regexp** sub, int nsub,
+  static void Round1(absl::Span<Regexp*> sub,
                      Regexp::ParseFlags flags,
                      std::vector<Splice>* splices);
-  static void Round2(Regexp** sub, int nsub,
+  static void Round2(absl::Span<Regexp*> sub,
                      Regexp::ParseFlags flags,
                      std::vector<Splice>* splices);
-  static void Round3(Regexp** sub, int nsub,
+  static void Round3(absl::Span<Regexp*> sub,
                      Regexp::ParseFlags flags,
                      std::vector<Splice>* splices);
 };
@@ -953,13 +1041,12 @@ class FactorAlternationImpl {
 // Rewrites sub to contain simplified list to alternate and returns
 // the new length of sub.  Adjusts reference counts accordingly
 // (incoming sub[i] decremented, outgoing sub[i] incremented).
-int Regexp::FactorAlternation(Regexp** sub, int nsub, ParseFlags flags) {
+int Regexp::FactorAlternation(absl::Span<Regexp*> sub, ParseFlags flags) {
   std::vector<Frame> stk;
-  stk.emplace_back(sub, nsub);
+  stk.emplace_back(sub);
 
   for (;;) {
     auto& sub = stk.back().sub;
-    auto& nsub = stk.back().nsub;
     auto& round = stk.back().round;
     auto& splices = stk.back().splices;
     auto& spliceidx = stk.back().spliceidx;
@@ -970,31 +1057,36 @@ int Regexp::FactorAlternation(Regexp** sub, int nsub, ParseFlags flags) {
       round++;
     } else if (spliceidx < static_cast<int>(splices.size())) {
       // We have at least one more Splice to factor. Recurse logically.
-      stk.emplace_back(splices[spliceidx].sub, splices[spliceidx].nsub);
+      stk.emplace_back(splices[spliceidx].sub);
       continue;
     } else {
       // We have no more Splices to factor. Apply them.
       auto iter = splices.begin();
-      int out = 0;
-      for (int i = 0; i < nsub; ) {
+      size_t out = 0;
+      for (size_t i = 0; i < sub.size(); ) {
         // Copy until we reach where the next Splice begins.
-        while (sub + i < iter->sub)
+        while (i < iter->start)
           sub[out++] = sub[i++];
         switch (round) {
           case 1:
           case 2: {
             // Assemble the Splice prefix and the suffixes.
-            Regexp* re[2];
-            re[0] = iter->prefix;
-            re[1] = Regexp::AlternateNoFactor(iter->sub, iter->nsuffix, flags);
-            sub[out++] = Regexp::Concat(re, 2, flags);
-            i += iter->nsub;
+            std::array<Regexp*, 2> re = {
+                iter->prefix,
+                Regexp::ConcatOrAlternate(
+                    kRegexpAlternate,
+                    iter->sub.subspan(0, static_cast<size_t>(iter->nsuffix)),
+                    flags, false),
+            };
+            sub[out++] = Regexp::ConcatOrAlternate(
+                kRegexpConcat, absl::MakeSpan(re), flags, false);
+            i += iter->sub.size();
             break;
           }
           case 3:
             // Just use the Splice prefix.
             sub[out++] = iter->prefix;
-            i += iter->nsub;
+            i += iter->sub.size();
             break;
           default:
             ABSL_LOG(DFATAL) << "unknown round: " << round;
@@ -1002,34 +1094,34 @@ int Regexp::FactorAlternation(Regexp** sub, int nsub, ParseFlags flags) {
         }
         // If we are done, copy until the end of sub.
         if (++iter == splices.end()) {
-          while (i < nsub)
+          while (i < sub.size())
             sub[out++] = sub[i++];
         }
       }
       splices.clear();
-      nsub = out;
+      sub = sub.subspan(0, out);
       // Advance to the next round of factoring.
       round++;
     }
 
     switch (round) {
       case 1:
-        FactorAlternationImpl::Round1(sub, nsub, flags, &splices);
+        FactorAlternationImpl::Round1(sub, flags, &splices);
         break;
       case 2:
-        FactorAlternationImpl::Round2(sub, nsub, flags, &splices);
+        FactorAlternationImpl::Round2(sub, flags, &splices);
         break;
       case 3:
-        FactorAlternationImpl::Round3(sub, nsub, flags, &splices);
+        FactorAlternationImpl::Round3(sub, flags, &splices);
         break;
       case 4:
         if (stk.size() == 1) {
           // We are at the top of the stack. Just return.
-          return nsub;
+          return static_cast<int>(sub.size());
         } else {
           // Pop the stack and set the number of suffixes.
           // (Note that references will be invalidated!)
-          int nsuffix = nsub;
+          int nsuffix = static_cast<int>(sub.size());
           stk.pop_back();
           stk.back().splices[stk.back().spliceidx].nsuffix = nsuffix;
           ++stk.back().spliceidx;
@@ -1049,59 +1141,59 @@ int Regexp::FactorAlternation(Regexp** sub, int nsub, ParseFlags flags) {
   }
 }
 
-void FactorAlternationImpl::Round1(Regexp** sub, int nsub,
+void FactorAlternationImpl::Round1(absl::Span<Regexp*> sub,
                                    Regexp::ParseFlags flags,
                                    std::vector<Splice>* splices) {
   // Round 1: Factor out common literal prefixes.
-  int start = 0;
-  Rune* rune = NULL;
-  int nrune = 0;
+  size_t start = 0;
+  absl::Span<const Rune> rune;
   Regexp::ParseFlags runeflags = Regexp::NoParseFlags;
-  for (int i = 0; i <= nsub; i++) {
+  for (size_t i = 0; i <= sub.size(); i++) {
     // Invariant: sub[start:i] consists of regexps that all
-    // begin with rune[0:nrune].
-    Rune* rune_i = NULL;
-    int nrune_i = 0;
+    // begin with rune.
+    absl::Span<const Rune> rune_i;
     Regexp::ParseFlags runeflags_i = Regexp::NoParseFlags;
-    if (i < nsub) {
-      rune_i = Regexp::LeadingString(sub[i], &nrune_i, &runeflags_i);
+    if (i < sub.size()) {
+      rune_i = Regexp::LeadingString(sub[i], &runeflags_i);
       if (runeflags_i == runeflags) {
-        int same = 0;
-        while (same < nrune && same < nrune_i && rune[same] == rune_i[same])
+        size_t same = 0;
+        while (same < rune.size() && same < rune_i.size() &&
+               rune[same] == rune_i[same])
           same++;
         if (same > 0) {
           // Matches at least one rune in current range.  Keep going around.
-          nrune = same;
+          rune = rune.subspan(0, same);
           continue;
         }
       }
     }
 
     // Found end of a run with common leading literal string:
-    // sub[start:i] all begin with rune[0:nrune],
+    // sub[start:i] all begin with rune,
     // but sub[i] does not even begin with rune[0].
     if (i == start) {
       // Nothing to do - first iteration.
     } else if (i == start+1) {
       // Just one: don't bother factoring.
     } else {
-      Regexp* prefix = Regexp::LiteralString(rune, nrune, runeflags);
-      for (int j = start; j < i; j++)
-        Regexp::RemoveLeadingString(sub[j], nrune);
-      splices->emplace_back(prefix, sub + start, i - start);
+      int nrune = static_cast<int>(rune.size());
+      Regexp* prefix = Regexp::LiteralString(
+          const_cast<Rune*>(rune.data()), nrune, runeflags);
+      for (size_t j = start; j < i; j++)
+        sub[j] = Regexp::RemoveLeadingString(sub[j], nrune);
+      splices->emplace_back(prefix, sub.subspan(start, i - start), start);
     }
 
     // Prepare for next iteration (if there is one).
-    if (i < nsub) {
+    if (i < sub.size()) {
       start = i;
       rune = rune_i;
-      nrune = nrune_i;
       runeflags = runeflags_i;
     }
   }
 }
 
-void FactorAlternationImpl::Round2(Regexp** sub, int nsub,
+void FactorAlternationImpl::Round2(absl::Span<Regexp*> sub,
                                    Regexp::ParseFlags flags,
                                    std::vector<Splice>* splices) {
   // Round 2: Factor out common simple prefixes,
@@ -1112,13 +1204,13 @@ void FactorAlternationImpl::Round2(Regexp** sub, int nsub,
   // are not safe to factor because that collapses their
   // distinct paths through the automaton, which affects
   // correctness in some cases.
-  int start = 0;
+  size_t start = 0;
   Regexp* first = NULL;
-  for (int i = 0; i <= nsub; i++) {
+  for (size_t i = 0; i <= sub.size(); i++) {
     // Invariant: sub[start:i] consists of regexps that all
     // begin with first.
     Regexp* first_i = NULL;
-    if (i < nsub) {
+    if (i < sub.size()) {
       first_i = Regexp::LeadingRegexp(sub[i]);
       if (first != NULL &&
           // first must be an empty-width op
@@ -1152,30 +1244,30 @@ void FactorAlternationImpl::Round2(Regexp** sub, int nsub,
       // Just one: don't bother factoring.
     } else {
       Regexp* prefix = first->Incref();
-      for (int j = start; j < i; j++)
+      for (size_t j = start; j < i; j++)
         sub[j] = Regexp::RemoveLeadingRegexp(sub[j]);
-      splices->emplace_back(prefix, sub + start, i - start);
+      splices->emplace_back(prefix, sub.subspan(start, i - start), start);
     }
 
     // Prepare for next iteration (if there is one).
-    if (i < nsub) {
+    if (i < sub.size()) {
       start = i;
       first = first_i;
     }
   }
 }
 
-void FactorAlternationImpl::Round3(Regexp** sub, int nsub,
+void FactorAlternationImpl::Round3(absl::Span<Regexp*> sub,
                                    Regexp::ParseFlags flags,
                                    std::vector<Splice>* splices) {
   // Round 3: Merge runs of literals and/or character classes.
-  int start = 0;
+  size_t start = 0;
   Regexp* first = NULL;
-  for (int i = 0; i <= nsub; i++) {
+  for (size_t i = 0; i <= sub.size(); i++) {
     // Invariant: sub[start:i] consists of regexps that all
     // are either literals (i.e. runes) or character classes.
     Regexp* first_i = NULL;
-    if (i < nsub) {
+    if (i < sub.size()) {
       first_i = sub[i];
       if (first != NULL &&
           (first->op() == kRegexpLiteral ||
@@ -1194,12 +1286,12 @@ void FactorAlternationImpl::Round3(Regexp** sub, int nsub,
       // Just one: don't bother factoring.
     } else {
       CharClassBuilder ccb;
-      for (int j = start; j < i; j++) {
+      for (size_t j = start; j < i; j++) {
         Regexp* re = sub[j];
         if (re->op() == kRegexpCharClass) {
           CharClass* cc = re->cc();
-          for (CharClass::iterator it = cc->begin(); it != cc->end(); ++it)
-            ccb.AddRangeFlags(it->lo, it->hi, re->parse_flags());
+          for (const RuneRange& rr : cc->ranges())
+            ccb.AddRangeFlags(rr.lo, rr.hi, re->parse_flags());
         } else if (re->op() == kRegexpLiteral) {
           if (re->parse_flags() & Regexp::FoldCase) {
             // AddFoldedRange() can terminate prematurely if the character class
@@ -1219,11 +1311,11 @@ void FactorAlternationImpl::Round3(Regexp** sub, int nsub,
         re->Decref();
       }
       Regexp* re = Regexp::NewCharClass(ccb.GetCharClass(), flags & ~Regexp::FoldCase);
-      splices->emplace_back(re, sub + start, i - start);
+      splices->emplace_back(re, sub.subspan(start, i - start), start);
     }
 
     // Prepare for next iteration (if there is one).
-    if (i < nsub) {
+    if (i < sub.size()) {
       start = i;
       first = first_i;
     }
@@ -1258,16 +1350,17 @@ void Regexp::ParseState::DoCollapse(RegexpOp op) {
   for (sub = stacktop_; sub != NULL && !IsMarker(sub->op()); sub = next) {
     next = sub->down_;
     if (sub->op_ == op) {
-      Regexp** sub_subs = sub->sub();
-      for (int k = sub->nsub_ - 1; k >= 0; k--)
-        subs[--i] = sub_subs[k]->Incref();
+      absl::Span<Regexp*> sub_subs = sub->sub_span();
+      for (size_t k = sub_subs.size(); k > 0; k--)
+        subs[--i] = sub_subs[k - 1]->Incref();
       sub->Decref();
     } else {
       subs[--i] = FinishRegexp(sub);
     }
   }
 
-  Regexp* re = ConcatOrAlternate(op, subs.data(), n, flags_, true);
+  Regexp* re = ConcatOrAlternate(
+      op, absl::MakeSpan(subs.data(), static_cast<size_t>(n)), flags_, true);
   re->simple_ = re->ComputeSimple();
   re->down_ = next;
   stacktop_ = re;
@@ -1332,8 +1425,8 @@ bool Regexp::ParseState::MaybeConcatString(int r, ParseFlags flags) {
   if (re1->op_ == kRegexpLiteral) {
     re2->AddRuneToString(re1->rune_);
   } else {
-    for (int i = 0; i < re1->nrunes_; i++)
-      re2->AddRuneToString(re1->runes_[i]);
+    for (Rune r1 : re1->runes_span())
+      re2->AddRuneToString(r1);
     re1->nrunes_ = 0;
     delete[] re1->runes_;
     re1->runes_ = NULL;
@@ -1659,21 +1752,25 @@ void CharClassBuilder::AddRangeFlags(
 
 // Look for a group with the given name.
 static const UGroup* LookupGroup(absl::string_view name,
-                                 const UGroup* groups, int ngroups) {
+                                 absl::Span<const UGroup> groups) {
   // Simple name lookup.
-  for (int i = 0; i < ngroups; i++)
-    if (absl::string_view(groups[i].name) == name)
-      return &groups[i];
+  for (const UGroup& group : groups)
+    if (absl::string_view(group.name) == name)
+      return &group;
   return NULL;
 }
 
 // Look for a POSIX group with the given name (e.g., "[:^alpha:]")
 static const UGroup* LookupPosixGroup(absl::string_view name) {
-  return LookupGroup(name, posix_groups, num_posix_groups);
+  return LookupGroup(
+      name, absl::MakeConstSpan(posix_groups,
+                                static_cast<size_t>(num_posix_groups)));
 }
 
 static const UGroup* LookupPerlGroup(absl::string_view name) {
-  return LookupGroup(name, perl_groups, num_perl_groups);
+  return LookupGroup(
+      name, absl::MakeConstSpan(perl_groups,
+                                static_cast<size_t>(num_perl_groups)));
 }
 
 #if !defined(RE2_USE_ICU)
@@ -1687,19 +1784,25 @@ static const UGroup* LookupUnicodeGroup(absl::string_view name) {
   // Special case: "Any" means any.
   if (name == absl::string_view("Any"))
     return &anygroup;
-  return LookupGroup(name, unicode_groups, num_unicode_groups);
+  return LookupGroup(
+      name, absl::MakeConstSpan(unicode_groups,
+                                static_cast<size_t>(num_unicode_groups)));
 }
 #endif
 
 // Add a UGroup or its negation to the character class.
 static void AddUGroup(CharClassBuilder* cc, const UGroup* g, int sign,
                       Regexp::ParseFlags parse_flags) {
+  absl::Span<const URange16> r16(
+      g->r16, g->nr16 > 0 ? static_cast<size_t>(g->nr16) : 0);
+  absl::Span<const URange32> r32(
+      g->r32, g->nr32 > 0 ? static_cast<size_t>(g->nr32) : 0);
   if (sign == +1) {
-    for (int i = 0; i < g->nr16; i++) {
-      cc->AddRangeFlags(g->r16[i].lo, g->r16[i].hi, parse_flags);
+    for (const URange16& r : r16) {
+      cc->AddRangeFlags(r.lo, r.hi, parse_flags);
     }
-    for (int i = 0; i < g->nr32; i++) {
-      cc->AddRangeFlags(g->r32[i].lo, g->r32[i].hi, parse_flags);
+    for (const URange32& r : r32) {
+      cc->AddRangeFlags(r.lo, r.hi, parse_flags);
     }
   } else {
     if (parse_flags & Regexp::FoldCase) {
@@ -1722,15 +1825,15 @@ static void AddUGroup(CharClassBuilder* cc, const UGroup* g, int sign,
       return;
     }
     int next = 0;
-    for (int i = 0; i < g->nr16; i++) {
-      if (next < g->r16[i].lo)
-        cc->AddRangeFlags(next, g->r16[i].lo - 1, parse_flags);
-      next = g->r16[i].hi + 1;
+    for (const URange16& r : r16) {
+      if (next < r.lo)
+        cc->AddRangeFlags(next, r.lo - 1, parse_flags);
+      next = r.hi + 1;
     }
-    for (int i = 0; i < g->nr32; i++) {
-      if (next < g->r32[i].lo)
-        cc->AddRangeFlags(next, g->r32[i].lo - 1, parse_flags);
-      next = g->r32[i].hi + 1;
+    for (const URange32& r : r32) {
+      if (next < r.lo)
+        cc->AddRangeFlags(next, r.lo - 1, parse_flags);
+      next = r.hi + 1;
     }
     if (next <= Runemax)
       cc->AddRangeFlags(next, Runemax, parse_flags);
@@ -1791,8 +1894,7 @@ ParseStatus ParseUnicodeGroup(absl::string_view* s,
     return kParseError;
   if (c != '{') {
     // Name is the bit of string we just skipped over for c.
-    const char* p = seq.data() + 2;
-    name = absl::string_view(p, static_cast<size_t>(s->data() - p));
+    name = seq.substr(2, seq.size() - 2 - s->size());
   } else {
     // Name is in braces. Look for closing }
     size_t end = s->find('}', 0);
@@ -1861,23 +1963,16 @@ static ParseStatus ParseCCName(absl::string_view* s,
                                Regexp::ParseFlags parse_flags,
                                CharClassBuilder* cc, RegexpStatus* status) {
   // Check begins with [:
-  const char* p = s->data();
-  const char* ep = s->data() + s->size();
-  if (ep - p < 2 || p[0] != '[' || p[1] != ':')
+  if (s->size() < 2 || (*s)[0] != '[' || (*s)[1] != ':')
     return kParseNothing;
 
   // Look for closing :].
-  const char* q;
-  for (q = p+2; q <= ep-2 && (*q != ':' || *(q+1) != ']'); q++)
-    ;
-
-  // If no closing :], then ignore.
-  if (q > ep-2)
+  size_t end = s->find(":]", 2);
+  if (end == absl::string_view::npos)
     return kParseNothing;
 
   // Got it.  Check that it's valid.
-  q += 2;
-  absl::string_view name(p, static_cast<size_t>(q - p));
+  absl::string_view name = s->substr(0, end + 2);
 
   const UGroup* g = LookupPosixGroup(name);
   if (g == NULL) {
@@ -2067,8 +2162,12 @@ static bool IsValidCaptureName(absl::string_view name) {
     CharClassBuilder ccb;
     for (absl::string_view group :
          {"Lu", "Ll", "Lt", "Lm", "Lo", "Nl", "Mn", "Mc", "Nd", "Pc"})
-      AddUGroup(&ccb, LookupGroup(group, unicode_groups, num_unicode_groups),
-                +1, Regexp::NoParseFlags);
+      AddUGroup(
+          &ccb,
+          LookupGroup(group, absl::MakeConstSpan(
+                                 unicode_groups,
+                                 static_cast<size_t>(num_unicode_groups))),
+          +1, Regexp::NoParseFlags);
     return ccb.GetCharClass();
   }();
 
@@ -2138,8 +2237,8 @@ bool Regexp::ParseState::ParsePerlFlags(absl::string_view* s) {
       return false;
     }
 
-    absl::string_view capture(t.data(), end+1);
-    absl::string_view name(t.data()+begin, end-begin);
+    absl::string_view capture = t.substr(0, end + 1);
+    absl::string_view name = t.substr(begin, end - begin);
     if (!IsValidUTF8(name, status_))
       return false;
     if (!IsValidCaptureName(name)) {

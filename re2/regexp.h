@@ -96,6 +96,7 @@
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "util/utf.h"
 
 namespace re2 {
@@ -248,7 +249,15 @@ class CharClass {
 
   typedef RuneRange* iterator;
   iterator begin() { return ranges_; }
-  iterator end() { return ranges_ + nranges_; }
+  iterator end() { return ranges().end(); }
+  absl::Span<RuneRange> ranges() {
+    return absl::MakeSpan(
+        ranges_, nranges_ > 0 ? static_cast<size_t>(nranges_) : 0);
+  }
+  absl::Span<const RuneRange> ranges() const {
+    return absl::MakeConstSpan(
+        ranges_, nranges_ > 0 ? static_cast<size_t>(nranges_) : 0);
+  }
 
   int size() { return nrunes_; }
   bool empty() { return nrunes_ == 0; }
@@ -333,6 +342,9 @@ class Regexp {
     else
       return submany_;
   }
+  absl::Span<Regexp*> sub_span() {
+    return absl::MakeSpan(sub(), static_cast<size_t>(nsub_));
+  }
 
   int min() {
     ABSL_DCHECK_EQ(op_, kRegexpRepeat);
@@ -365,6 +377,11 @@ class Regexp {
   int nrunes() {
     ABSL_DCHECK_EQ(op_, kRegexpLiteralString);
     return nrunes_;
+  }
+  absl::Span<Rune> runes_span() {
+    ABSL_DCHECK_EQ(op_, kRegexpLiteralString);
+    return absl::MakeSpan(
+        runes_, nrunes_ > 0 ? static_cast<size_t>(nrunes_) : 0);
   }
   int match_id() {
     ABSL_DCHECK_EQ(op_, kRegexpHaveMatch);
@@ -511,17 +528,18 @@ class Regexp {
   // Constructor that generates a concatenation or alternation,
   // enforcing the limit on the number of subexpressions for
   // a particular Regexp.
-  static Regexp* ConcatOrAlternate(RegexpOp op, Regexp** subs, int nsubs,
+  static Regexp* ConcatOrAlternate(RegexpOp op, absl::Span<Regexp*> subs,
                                    ParseFlags flags, bool can_factor);
 
   // Returns the leading string that re starts with.
-  // The returned Rune* points into a piece of re,
+  // The returned span points into a piece of re,
   // so it must not be used after the caller calls re->Decref().
-  static Rune* LeadingString(Regexp* re, int* nrune, ParseFlags* flags);
+  static absl::Span<const Rune> LeadingString(Regexp* re, ParseFlags* flags);
 
-  // Removes the first n leading runes from the beginning of re.
-  // Edits re in place.
-  static void RemoveLeadingString(Regexp* re, int n);
+  // Removes the first n leading runes from the beginning of re and returns
+  // the remainder.  Consumes the reference to re and edits in place only when
+  // nodes along the modified path are exclusively owned (ref_ == 1).
+  static Regexp* RemoveLeadingString(Regexp* re, int n);
 
   // Returns the leading regexp in re's top-level concatenation.
   // The returned Regexp* points at re or a sub-expression of re,
@@ -529,12 +547,13 @@ class Regexp {
   static Regexp* LeadingRegexp(Regexp* re);
 
   // Removes LeadingRegexp(re) from re and returns the remainder.
-  // Might edit re in place.
+  // Consumes the reference to re and edits in place only when re is
+  // exclusively owned (ref_ == 1).
   static Regexp* RemoveLeadingRegexp(Regexp* re);
 
   // Simplifies an alternation of literal strings by factoring out
   // common prefixes.
-  static int FactorAlternation(Regexp** sub, int nsub, ParseFlags flags);
+  static int FactorAlternation(absl::Span<Regexp*> sub, ParseFlags flags);
   friend class FactorAlternationImpl;
 
   // Is a == b?  Only efficient on regexps that have not been through
@@ -552,9 +571,6 @@ class Regexp {
 
   // Add Rune to LiteralString
   void AddRuneToString(Rune r);
-
-  // Swaps this with that, in place.
-  void Swap(Regexp *that);
 
   // Operator.  See description of operators above.
   // uint8_t instead of RegexpOp to control space usage.
