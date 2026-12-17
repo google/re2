@@ -167,9 +167,8 @@ int ToStringWalker::PostVisit(Regexp* re, int parent_arg, int pre_arg,
       break;
 
     case kRegexpLiteralString:
-      for (int i = 0; i < re->nrunes(); i++)
-        AppendLiteral(t_, re->runes()[i],
-                      (re->parse_flags() & Regexp::FoldCase) != 0);
+      for (Rune r : re->runes_span())
+        AppendLiteral(t_, r, (re->parse_flags() & Regexp::FoldCase) != 0);
       if (prec < PrecConcat)
         t_->append(")");
       break;
@@ -182,10 +181,11 @@ int ToStringWalker::PostVisit(Regexp* re, int parent_arg, int pre_arg,
     case kRegexpAlternate:
       // Clumsy but workable: the children all appended |
       // at the end of their strings, so just remove the last one.
-      if ((*t_)[t_->size()-1] == '|')
-        t_->erase(t_->size()-1);
-      else
-        ABSL_LOG(DFATAL) << "Bad final char: " << t_;
+      if (!t_->empty() && t_->back() == '|') {
+        t_->pop_back();
+      } else if (!stopped_early()) {
+        ABSL_LOG(DFATAL) << "Bad final char: " << *t_;
+      }
       if (prec < PrecAlternate)
         t_->append(")");
       break;
@@ -275,8 +275,8 @@ int ToStringWalker::PostVisit(Regexp* re, int parent_arg, int pre_arg,
         cc = cc->Negate();
         t_->append("^");
       }
-      for (CharClass::iterator i = cc->begin(); i != cc->end(); ++i)
-        AppendCCRange(t_, i->lo, i->hi);
+      for (const RuneRange& rr : cc->ranges())
+        AppendCCRange(t_, rr.lo, rr.hi);
       if (cc != re->cc())
         cc->Delete();
       t_->append("]");

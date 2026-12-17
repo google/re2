@@ -18,6 +18,7 @@
 #include "absl/base/macros.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
+#include "absl/types/span.h"
 #include "re2/regexp.h"
 
 namespace re2 {
@@ -196,13 +197,15 @@ template<typename T> T Regexp::Walker<T>::WalkInternal(Regexp* re, T top_arg,
       }
       default: {
         if (re->nsub_ > 0) {
-          Regexp** sub = re->sub();
+          absl::Span<Regexp*> sub = re->sub_span();
           if (s->n < re->nsub_) {
-            if (use_copy && s->n > 0 && sub[s->n - 1] == sub[s->n]) {
-              s->child_args[s->n] = Copy(s->child_args[s->n - 1]);
+            size_t idx = static_cast<size_t>(s->n);
+            if (use_copy && idx > 0 && sub[idx - 1] == sub[idx]) {
+              absl::Span<T> args(s->child_args, sub.size());
+              args[idx] = Copy(args[idx - 1]);
               s->n++;
             } else {
-              stack_.push(WalkState<T>(sub[s->n], s->pre_arg));
+              stack_.push(WalkState<T>(sub[idx], s->pre_arg));
             }
             continue;
           }
@@ -221,10 +224,12 @@ template<typename T> T Regexp::Walker<T>::WalkInternal(Regexp* re, T top_arg,
     if (stack_.empty())
       return t;
     s = &stack_.top();
-    if (s->child_args != NULL)
-      s->child_args[s->n] = t;
-    else
+    if (s->child_args != NULL) {
+      absl::Span<T> args(s->child_args, static_cast<size_t>(s->re->nsub_));
+      args[static_cast<size_t>(s->n)] = t;
+    } else {
       s->child_arg = t;
+    }
     s->n++;
   }
 }

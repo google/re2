@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -22,6 +23,7 @@
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
 #include "re2/pod_array.h"
 #include "re2/walker-inl.h"
 #include "util/utf.h"
@@ -158,9 +160,7 @@ void Regexp::Destroy() {
     if (re->ref_ != 0)
       ABSL_LOG(DFATAL) << "Bad reference count " << re->ref_;
     if (re->nsub_ > 0) {
-      Regexp** subs = re->sub();
-      for (int i = 0; i < re->nsub_; i++) {
-        Regexp* sub = subs[i];
+      for (Regexp* sub : re->sub_span()) {
         if (sub == NULL)
           continue;
         if (sub->ref_ == kMaxRef)
@@ -173,7 +173,7 @@ void Regexp::Destroy() {
         }
       }
       if (re->nsub_ > 1)
-        delete[] subs;
+        delete[] re->submany_;
       re->nsub_ = 0;
     }
     delete re;
@@ -182,19 +182,43 @@ void Regexp::Destroy() {
 
 void Regexp::AddRuneToString(Rune r) {
   ABSL_DCHECK(op_ == kRegexpLiteralString);
-  if (nrunes_ == 0) {
+  ABSL_CHECK_GE(nrunes_, 0);
+  ABSL_CHECK_LT(nrunes_, std::numeric_limits<int>::max());
+  size_t count = static_cast<size_t>(nrunes_);
+  size_t cap;
+  if (count == 0) {
     // start with 8
-    runes_ = new Rune[8];
-  } else if (nrunes_ >= 8 && (nrunes_ & (nrunes_ - 1)) == 0) {
+    cap = 8;
+    runes_ = new Rune[cap];
+  } else if (count < 8) {
+    cap = 8;
+  } else if ((count & (count - 1)) == 0) {
     // double on powers of two
-    Rune *old = runes_;
-    runes_ = new Rune[nrunes_ * 2];
-    for (int i = 0; i < nrunes_; i++)
-      runes_[i] = old[i];
+    Rune* old = runes_;
+    absl::Span<const Rune> old_span(old, count);
+    ABSL_CHECK_LE(count,
+                  std::numeric_limits<size_t>::max() / (2 * sizeof(Rune)));
+    cap = count * 2;
+    runes_ = new Rune[cap];
+    absl::Span<Rune> new_span(runes_, cap);
+    std::copy(old_span.begin(), old_span.end(), new_span.begin());
     delete[] old;
+  } else {
+    // Allocated capacity is the smallest power of two strictly greater than
+    // count (at least 8).
+    cap = count;
+    cap |= cap >> 1;
+    cap |= cap >> 2;
+    cap |= cap >> 4;
+    cap |= cap >> 8;
+    cap |= cap >> 16;
+    if constexpr (sizeof(size_t) > 4)
+      cap |= cap >> 32;
+    cap++;
   }
 
-  runes_[nrunes_++] = r;
+  absl::Span<Rune>(runes_, cap)[count] = r;
+  nrunes_++;
 }
 
 Regexp* Regexp::HaveMatch(int match_id, ParseFlags flags) {
@@ -244,8 +268,9 @@ Regexp* Regexp::Quest(Regexp* sub, ParseFlags flags) {
   return StarPlusOrQuest(kRegexpQuest, sub, flags);
 }
 
-Regexp* Regexp::ConcatOrAlternate(RegexpOp op, Regexp** sub, int nsub,
+Regexp* Regexp::ConcatOrAlternate(RegexpOp op, absl::Span<Regexp*> sub,
                                   ParseFlags flags, bool can_factor) {
+  int nsub = static_cast<int>(sub.size());
   if (nsub == 1)
     return sub[0];
 
@@ -260,9 +285,11 @@ Regexp* Regexp::ConcatOrAlternate(RegexpOp op, Regexp** sub, int nsub,
   if (op == kRegexpAlternate && can_factor) {
     // Going to edit sub; make a copy so we don't step on caller.
     subcopy = PODArray<Regexp*>(nsub);
-    memmove(subcopy.data(), sub, nsub * sizeof sub[0]);
-    sub = subcopy.data();
-    nsub = FactorAlternation(sub, nsub, flags);
+    absl::Span<Regexp*> copy_span(subcopy.data(), static_cast<size_t>(nsub));
+    std::copy(sub.begin(), sub.end(), copy_span.begin());
+    sub = copy_span;
+    nsub = FactorAlternation(sub, flags);
+    sub = sub.subspan(0, static_cast<size_t>(nsub));
     if (nsub == 1) {
       Regexp* re = sub[0];
       return re;
@@ -272,36 +299,46 @@ Regexp* Regexp::ConcatOrAlternate(RegexpOp op, Regexp** sub, int nsub,
   if (nsub > kMaxNsub) {
     // Too many subexpressions to fit in a single Regexp.
     // Make a two-level tree.  Two levels gets us to 65535^2.
-    int nbigsub = (nsub+kMaxNsub-1)/kMaxNsub;
+    int nbigsub = (nsub - 1) / kMaxNsub + 1;
     Regexp* re = new Regexp(op, flags);
     re->AllocSub(nbigsub);
-    Regexp** subs = re->sub();
+    absl::Span<Regexp*> subs = re->sub_span();
     for (int i = 0; i < nbigsub - 1; i++)
-      subs[i] = ConcatOrAlternate(op, sub+i*kMaxNsub, kMaxNsub, flags, false);
-    subs[nbigsub - 1] = ConcatOrAlternate(op, sub+(nbigsub-1)*kMaxNsub,
-                                          nsub - (nbigsub-1)*kMaxNsub, flags,
-                                          false);
+      subs[i] = ConcatOrAlternate(
+          op, sub.subspan(static_cast<size_t>(i) * kMaxNsub, kMaxNsub), flags,
+          false);
+    subs[nbigsub - 1] = ConcatOrAlternate(
+        op, sub.subspan(static_cast<size_t>(nbigsub - 1) * kMaxNsub), flags,
+        false);
     return re;
   }
 
   Regexp* re = new Regexp(op, flags);
   re->AllocSub(nsub);
-  Regexp** subs = re->sub();
-  for (int i = 0; i < nsub; i++)
-    subs[i] = sub[i];
+  absl::Span<Regexp*> subs = re->sub_span();
+  std::copy(sub.begin(), sub.end(), subs.begin());
   return re;
 }
 
 Regexp* Regexp::Concat(Regexp** sub, int nsub, ParseFlags flags) {
-  return ConcatOrAlternate(kRegexpConcat, sub, nsub, flags, false);
+  return ConcatOrAlternate(
+      kRegexpConcat,
+      absl::MakeSpan(sub, nsub > 0 ? static_cast<size_t>(nsub) : 0), flags,
+      false);
 }
 
 Regexp* Regexp::Alternate(Regexp** sub, int nsub, ParseFlags flags) {
-  return ConcatOrAlternate(kRegexpAlternate, sub, nsub, flags, true);
+  return ConcatOrAlternate(
+      kRegexpAlternate,
+      absl::MakeSpan(sub, nsub > 0 ? static_cast<size_t>(nsub) : 0), flags,
+      true);
 }
 
 Regexp* Regexp::AlternateNoFactor(Regexp** sub, int nsub, ParseFlags flags) {
-  return ConcatOrAlternate(kRegexpAlternate, sub, nsub, flags, false);
+  return ConcatOrAlternate(
+      kRegexpAlternate,
+      absl::MakeSpan(sub, nsub > 0 ? static_cast<size_t>(nsub) : 0), flags,
+      false);
 }
 
 Regexp* Regexp::Capture(Regexp* sub, ParseFlags flags, int cap) {
@@ -333,8 +370,8 @@ Regexp* Regexp::LiteralString(Rune* runes, int nrunes, ParseFlags flags) {
   if (nrunes == 1)
     return NewLiteral(runes[0], flags);
   Regexp* re = new Regexp(kRegexpLiteralString, flags);
-  for (int i = 0; i < nrunes; i++)
-    re->AddRuneToString(runes[i]);
+  for (Rune r : absl::MakeConstSpan(runes, static_cast<size_t>(nrunes)))
+    re->AddRuneToString(r);
   return re;
 }
 
@@ -342,17 +379,6 @@ Regexp* Regexp::NewCharClass(CharClass* cc, ParseFlags flags) {
   Regexp* re = new Regexp(kRegexpCharClass, flags);
   re->cc_ = cc;
   return re;
-}
-
-void Regexp::Swap(Regexp* that) {
-  // Regexp is not trivially copyable, so we cannot freely copy it with
-  // memmove(3), but swapping objects like so is safe for our purposes.
-  char tmp[sizeof *this];
-  void* vthis = reinterpret_cast<void*>(this);
-  void* vthat = reinterpret_cast<void*>(that);
-  memmove(tmp, vthis, sizeof *this);
-  memmove(vthis, vthat, sizeof *this);
-  memmove(vthat, tmp, sizeof *this);
 }
 
 // Tests equality of all top-level structure but not subregexps.
@@ -464,16 +490,19 @@ bool Regexp::Equal(Regexp* a, Regexp* b) {
       default:
         break;
       case kRegexpAlternate:
-      case kRegexpConcat:
-        for (int i = 0; i < a->nsub(); i++) {
-          a2 = a->sub()[i];
-          b2 = b->sub()[i];
+      case kRegexpConcat: {
+        absl::Span<Regexp*> asub = a->sub_span();
+        absl::Span<Regexp*> bsub = b->sub_span();
+        for (size_t i = 0; i < asub.size(); i++) {
+          a2 = asub[i];
+          b2 = bsub[i];
           if (!TopEqual(a2, b2))
             return false;
           stk.push_back(a2);
           stk.push_back(b2);
         }
         break;
+      }
 
       case kRegexpStar:
       case kRegexpPlus:
@@ -527,9 +556,10 @@ static const char *kErrorStrings[] = {
 };
 
 std::string RegexpStatus::CodeText(enum RegexpStatusCode code) {
-  if (code < 0 || code >= ABSL_ARRAYSIZE(kErrorStrings))
+  absl::Span<const char* const> errors(kErrorStrings);
+  if (code < 0 || static_cast<size_t>(code) >= errors.size())
     code = kRegexpInternalError;
-  return kErrorStrings[code];
+  return errors[code];
 }
 
 std::string RegexpStatus::Text() const {
@@ -675,16 +705,20 @@ std::map<int, std::string>* Regexp::CaptureNames() {
 
 void ConvertRunesToBytes(bool latin1, Rune* runes, int nrunes,
                          std::string* bytes) {
+  absl::Span<const Rune> rune_span(
+      runes, nrunes > 0 ? static_cast<size_t>(nrunes) : 0);
   if (latin1) {
-    bytes->resize(nrunes);
-    for (int i = 0; i < nrunes; i++)
-      (*bytes)[i] = static_cast<char>(runes[i]);
+    bytes->resize(rune_span.size());
+    for (size_t i = 0; i < rune_span.size(); i++)
+      (*bytes)[i] = static_cast<char>(rune_span[i]);
   } else {
-    bytes->resize(nrunes * UTFmax);  // worst case
-    char* p = &(*bytes)[0];
-    for (int i = 0; i < nrunes; i++)
-      p += runetochar(p, &runes[i]);
-    bytes->resize(p - &(*bytes)[0]);
+    bytes->clear();
+    bytes->reserve(rune_span.size() * UTFmax);  // worst case
+    char buf[UTFmax];
+    for (Rune r : rune_span) {
+      int n = runetochar(buf, &r);
+      bytes->append(buf, n);
+    }
     bytes->shrink_to_fit();
   }
 }
@@ -705,20 +739,22 @@ bool Regexp::RequiredPrefix(std::string* prefix, bool* foldcase,
   // 3. the rest
   if (op_ != kRegexpConcat)
     return false;
-  int i = 0;
-  while (i < nsub_ && sub()[i]->op_ == kRegexpBeginText)
+  absl::Span<Regexp*> subs = sub_span();
+  size_t i = 0;
+  while (i < subs.size() && subs[i]->op_ == kRegexpBeginText)
     i++;
-  if (i == 0 || i >= nsub_)
+  if (i == 0 || i >= subs.size())
     return false;
-  Regexp* re = sub()[i];
+  Regexp* re = subs[i];
   if (re->op_ != kRegexpLiteral &&
       re->op_ != kRegexpLiteralString)
     return false;
   i++;
-  if (i < nsub_) {
-    for (int j = i; j < nsub_; j++)
-      sub()[j]->Incref();
-    *suffix = Concat(sub() + i, nsub_ - i, parse_flags());
+  if (i < subs.size()) {
+    for (size_t j = i; j < subs.size(); j++)
+      subs[j]->Incref();
+    *suffix =
+        ConcatOrAlternate(kRegexpConcat, subs.subspan(i), parse_flags(), false);
   } else {
     *suffix = new Regexp(kRegexpEmptyMatch, parse_flags());
   }
@@ -937,10 +973,14 @@ void CharClassBuilder::Negate() {
 // necessitating a special allocator and Delete method.
 
 CharClass* CharClass::New(size_t maxranges) {
-  CharClass* cc;
-  uint8_t* data = new uint8_t[sizeof *cc + maxranges*sizeof cc->ranges_[0]];
-  cc = reinterpret_cast<CharClass*>(data);
-  cc->ranges_ = reinterpret_cast<RuneRange*>(data + sizeof *cc);
+  ABSL_CHECK_LE(maxranges,
+                (std::numeric_limits<size_t>::max() - sizeof(CharClass)) /
+                    sizeof(RuneRange));
+  size_t total = sizeof(CharClass) + maxranges * sizeof(RuneRange);
+  uint8_t* data = new uint8_t[total];
+  CharClass* cc = reinterpret_cast<CharClass*>(data);
+  cc->ranges_ = reinterpret_cast<RuneRange*>(
+      absl::MakeSpan(data, total).subspan(sizeof(CharClass)).data());
   cc->nranges_ = 0;
   cc->folds_ascii_ = false;
   cc->nrunes_ = 0;
@@ -953,35 +993,35 @@ void CharClass::Delete() {
 }
 
 CharClass* CharClass::Negate() {
-  CharClass* cc = CharClass::New(static_cast<size_t>(nranges_+1));
+  size_t maxranges = static_cast<size_t>(nranges_) + 1;
+  CharClass* cc = CharClass::New(maxranges);
   cc->folds_ascii_ = folds_ascii_;
   cc->nrunes_ = Runemax + 1 - nrunes_;
-  int n = 0;
+  absl::Span<RuneRange> out(cc->ranges_, maxranges);
+  size_t n = 0;
   int nextlo = 0;
-  for (CharClass::iterator it = begin(); it != end(); ++it) {
-    if (it->lo == nextlo) {
-      nextlo = it->hi + 1;
+  for (const RuneRange& rr : ranges()) {
+    if (rr.lo == nextlo) {
+      nextlo = rr.hi + 1;
     } else {
-      cc->ranges_[n++] = RuneRange(nextlo, it->lo - 1);
-      nextlo = it->hi + 1;
+      out[n++] = RuneRange(nextlo, rr.lo - 1);
+      nextlo = rr.hi + 1;
     }
   }
   if (nextlo <= Runemax)
-    cc->ranges_[n++] = RuneRange(nextlo, Runemax);
-  cc->nranges_ = n;
+    out[n++] = RuneRange(nextlo, Runemax);
+  cc->nranges_ = static_cast<int>(n);
   return cc;
 }
 
 bool CharClass::Contains(Rune r) const {
-  RuneRange* rr = ranges_;
-  int n = nranges_;
-  while (n > 0) {
-    int m = n/2;
+  absl::Span<const RuneRange> rr = ranges();
+  while (!rr.empty()) {
+    size_t m = rr.size() / 2;
     if (rr[m].hi < r) {
-      rr += m+1;
-      n -= m+1;
+      rr = rr.subspan(m + 1);
     } else if (r < rr[m].lo) {
-      n = m;
+      rr = rr.subspan(0, m);
     } else {  // rr[m].lo <= r && r <= rr[m].hi
       return true;
     }
@@ -991,11 +1031,12 @@ bool CharClass::Contains(Rune r) const {
 
 CharClass* CharClassBuilder::GetCharClass() {
   CharClass* cc = CharClass::New(ranges_.size());
-  int n = 0;
+  absl::Span<RuneRange> out(cc->ranges_, ranges_.size());
+  size_t n = 0;
   for (iterator it = begin(); it != end(); ++it)
-    cc->ranges_[n++] = *it;
-  cc->nranges_ = n;
-  ABSL_DCHECK_LE(n, static_cast<int>(ranges_.size()));
+    out[n++] = *it;
+  cc->nranges_ = static_cast<int>(n);
+  ABSL_DCHECK_LE(n, ranges_.size());
   cc->nrunes_ = nrunes_;
   cc->folds_ascii_ = FoldsASCII();
   return cc;
