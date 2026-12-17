@@ -1696,4 +1696,30 @@ TEST(RE2, InitNULL) {
   ASSERT_TRUE(RE2::FullMatch("", NULL));
 }
 
+TEST(RE2, ExtractAndRewriteAliasOut) {
+  std::string text(1000, 'a');
+  RE2 re("(a+)");
+
+  std::string out(1000, 'p');
+  out += "\\1\\1\\1";
+  out.shrink_to_fit();
+  absl::string_view rw(out.data() + 1000, 6);
+  ASSERT_TRUE(RE2::Extract(text, re, rw, &out));
+  EXPECT_EQ(out, std::string(3000, 'a'));
+
+  std::string rw_out(1000, 'p');
+  rw_out += "\\1\\1\\1";
+  rw_out.shrink_to_fit();
+  absl::string_view rw2(rw_out.data() + 1000, 6);
+  absl::string_view vec1[2] = {"x", "y"};
+  ASSERT_TRUE(re.Rewrite(&rw_out, rw2, vec1, 2));
+  EXPECT_EQ(rw_out, std::string(1000, 'p') + "\\1\\1\\1yyy");
+
+  std::string vec_out(1000, 'q');
+  vec_out.shrink_to_fit();
+  absl::string_view vec2[2] = {vec_out, vec_out};
+  ASSERT_TRUE(re.Rewrite(&vec_out, "\\1\\1", vec2, 2));
+  EXPECT_EQ(vec_out, std::string(3000, 'q'));
+}
+
 }  // namespace re2
