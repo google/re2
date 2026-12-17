@@ -4,16 +4,23 @@
 
 // Test prog.cc, compile.cc
 
+#include <limits.h>
 #include <stddef.h>
 
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "absl/base/macros.h"
 #include "absl/log/absl_log.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "gtest/gtest.h"
+#include "re2/bitmap256.h"
 #include "re2/prog.h"
 #include "re2/regexp.h"
+#include "re2/sparse_array.h"
+#include "re2/sparse_set.h"
 
 namespace re2 {
 
@@ -426,6 +433,281 @@ TEST(TestCompile, Bug35237384) {
             "36+ nop -> 33\n"
             "37. byte [53-53] 0 -> 16\n",
       forward);
+}
+
+TEST(SparseArrayTest, SelfCopyAndSelfMoveAssignment) {
+  SparseArray<int> a(8);
+  a.set(1, 111);
+  a.set(3, 333);
+  a.set(7, 777);
+
+  // Self-copy-assignment must preserve all entries without freeing buffers
+  // before copying or reading uninitialized memory.
+  SparseArray<int>& a_ref = a;
+  a = a_ref;
+  ASSERT_EQ(a.size(), 3);
+  EXPECT_EQ(a.max_size(), 8);
+  ASSERT_TRUE(a.has_index(1));
+  ASSERT_TRUE(a.has_index(3));
+  ASSERT_TRUE(a.has_index(7));
+  EXPECT_EQ(a.get_existing(1), 111);
+  EXPECT_EQ(a.get_existing(3), 333);
+  EXPECT_EQ(a.get_existing(7), 777);
+
+  std::vector<int> indices;
+  for (const auto& kv : a.span())
+    indices.push_back(kv.index());
+  EXPECT_EQ(indices, (std::vector<int>{1, 3, 7}));
+
+  // Self-move-assignment must not wipe size_ or data.
+  a = std::move(a_ref);
+  ASSERT_EQ(a.size(), 3);
+  EXPECT_EQ(a.max_size(), 8);
+  ASSERT_TRUE(a.has_index(1));
+  ASSERT_TRUE(a.has_index(3));
+  ASSERT_TRUE(a.has_index(7));
+  EXPECT_EQ(a.get_existing(1), 111);
+  EXPECT_EQ(a.get_existing(3), 333);
+  EXPECT_EQ(a.get_existing(7), 777);
+
+  // Copy construction and copy assignment from populated and empty arrays.
+  SparseArray<int> copy(a);
+  ASSERT_EQ(copy.size(), 3);
+  EXPECT_EQ(copy.get_existing(3), 333);
+
+  SparseArray<int> empty_src;
+  SparseArray<int> empty_copy(empty_src);
+  EXPECT_EQ(empty_copy.size(), 0);
+  EXPECT_EQ(empty_copy.max_size(), 0);
+  EXPECT_TRUE(empty_copy.span().empty());
+
+  copy = empty_src;
+  EXPECT_EQ(copy.size(), 0);
+  EXPECT_EQ(copy.max_size(), 0);
+  EXPECT_TRUE(copy.span().empty());
+
+  // Move assignment empties source and preserves destination.
+  SparseArray<int> moved;
+  moved = std::move(a);
+  EXPECT_EQ(a.size(), 0);
+  EXPECT_EQ(a.max_size(), 0);
+  EXPECT_TRUE(a.span().empty());
+  ASSERT_EQ(moved.size(), 3);
+  EXPECT_EQ(moved.get_existing(7), 777);
+
+  // Copying/resizing SparseArray<bool> must only read live dense_ slots.
+  SparseArray<bool> flags(16);
+  flags.set(2, true);
+  flags.set(5, false);
+  SparseArray<bool> flags_copy(flags);
+  ASSERT_EQ(flags_copy.size(), 2);
+  EXPECT_TRUE(flags_copy.get_existing(2));
+  EXPECT_FALSE(flags_copy.get_existing(5));
+  flags_copy.resize(32);
+  ASSERT_EQ(flags_copy.size(), 2);
+  EXPECT_TRUE(flags_copy.get_existing(2));
+  EXPECT_FALSE(flags_copy.get_existing(5));
+}
+
+TEST(SparseArrayTest, NegativeAndZeroSizes) {
+  SparseArray<int> neg(-1);
+  EXPECT_EQ(neg.size(), 0);
+  EXPECT_EQ(neg.max_size(), 0);
+  EXPECT_TRUE(neg.empty());
+  EXPECT_EQ(neg.begin(), neg.end());
+  EXPECT_TRUE(neg.span().empty());
+
+  SparseArray<int> neg_min(INT_MIN);
+  EXPECT_EQ(neg_min.size(), 0);
+  EXPECT_EQ(neg_min.max_size(), 0);
+  EXPECT_TRUE(neg_min.span().empty());
+
+  SparseArray<int> zero(0);
+  EXPECT_EQ(zero.size(), 0);
+  EXPECT_EQ(zero.max_size(), 0);
+  EXPECT_TRUE(zero.span().empty());
+
+  // Negative resize on an empty array must not produce negative size_.
+  zero.resize(-1);
+  zero.resize(INT_MIN);
+  EXPECT_EQ(zero.size(), 0);
+  EXPECT_EQ(zero.max_size(), 0);
+  zero.resize(8);
+  zero.set(0, 10);
+  zero.set(2, 20);
+  zero.set(5, 50);
+  ASSERT_EQ(zero.size(), 3);
+
+  // Negative resize on a populated array clears it safely while maintaining
+  // 0 <= size_ <= max_size().
+  zero.resize(-1);
+  EXPECT_EQ(zero.size(), 0);
+  EXPECT_TRUE(zero.empty());
+  EXPECT_TRUE(zero.span().empty());
+  for (int i = 0; i < zero.max_size(); ++i)
+    EXPECT_FALSE(zero.has_index(i));
+
+  zero.set(1, 99);
+  zero.set(6, 66);
+  ASSERT_EQ(zero.size(), 2);
+  EXPECT_EQ(zero.get_existing(1), 99);
+  EXPECT_EQ(zero.get_existing(6), 66);
+
+  // Truncate and then grow; only live entries survive.
+  zero.resize(1);
+  ASSERT_EQ(zero.size(), 1);
+  EXPECT_TRUE(zero.has_index(1));
+  EXPECT_FALSE(zero.has_index(6));
+
+  zero.resize(16);
+  ASSERT_EQ(zero.size(), 1);
+  EXPECT_EQ(zero.max_size(), 16);
+  EXPECT_TRUE(zero.has_index(1));
+  EXPECT_EQ(zero.get_existing(1), 99);
+  zero.set(15, 150);
+  ASSERT_EQ(zero.size(), 2);
+  EXPECT_EQ(zero.get_existing(15), 150);
+
+#if defined(NDEBUG)
+  // Release-mode capacity guard against duplicate set_new when full and
+  // subsequent set() on an absent index after duplicate set_new fills dense_.
+  SparseArray<int> small(2);
+  small.set_new(0, 10);
+  small.set_new(1, 20);
+  small.set_new(0, 30);
+  EXPECT_EQ(small.size(), 2);
+  EXPECT_EQ(small.get_existing(0), 10);
+  EXPECT_EQ(small.get_existing(1), 20);
+
+  SparseArray<int> dup(2);
+  dup.set_new(0, 10);
+  dup.set_new(0, 20);
+  dup.set(1, 30);
+  EXPECT_EQ(dup.size(), 2);
+  EXPECT_FALSE(dup.has_index(1));
+#endif
+}
+
+TEST(SparseSetTest, NegativeAndZeroSizesAndGrowth) {
+  SparseSet neg(-1);
+  EXPECT_EQ(neg.size(), 0);
+  EXPECT_EQ(neg.max_size(), 0);
+  EXPECT_TRUE(neg.empty());
+  EXPECT_EQ(neg.begin(), neg.end());
+  EXPECT_TRUE(neg.span().empty());
+
+  SparseSet neg_min(INT_MIN);
+  EXPECT_EQ(neg_min.size(), 0);
+  EXPECT_EQ(neg_min.max_size(), 0);
+
+  SparseSet s(0);
+  EXPECT_EQ(s.size(), 0);
+  EXPECT_EQ(s.max_size(), 0);
+  s.resize(-1);
+  s.resize(INT_MIN);
+  EXPECT_EQ(s.size(), 0);
+
+  s.resize(8);
+  s.insert(0);
+  s.insert(3);
+  s.insert(7);
+  ASSERT_EQ(s.size(), 3);
+  EXPECT_EQ(std::vector<int>(s.span().begin(), s.span().end()),
+            (std::vector<int>{0, 3, 7}));
+
+  // Negative resize must clamp size_ to 0 rather than corrupting it.
+  s.resize(-1);
+  EXPECT_EQ(s.size(), 0);
+  EXPECT_TRUE(s.empty());
+  EXPECT_TRUE(s.span().empty());
+  for (int i = 0; i < s.max_size(); ++i)
+    EXPECT_FALSE(s.contains(i));
+
+  s.insert(1);
+  s.insert(5);
+  ASSERT_EQ(s.size(), 2);
+  EXPECT_TRUE(s.contains(1));
+  EXPECT_TRUE(s.contains(5));
+
+  // Truncate and grow.
+  s.resize(1);
+  ASSERT_EQ(s.size(), 1);
+  EXPECT_TRUE(s.contains(1));
+  EXPECT_FALSE(s.contains(5));
+
+  s.resize(16);
+  ASSERT_EQ(s.size(), 1);
+  EXPECT_EQ(s.max_size(), 16);
+  EXPECT_TRUE(s.contains(1));
+  s.insert(12);
+  ASSERT_EQ(s.size(), 2);
+  EXPECT_TRUE(s.contains(12));
+
+#if defined(NDEBUG)
+  // Release-mode capacity guard against duplicate insert_new when full and
+  // subsequent insert() on an absent index after duplicate insert_new fills
+  // dense_.
+  SparseSet small(2);
+  small.insert_new(0);
+  small.insert_new(1);
+  small.insert_new(0);
+  EXPECT_EQ(small.size(), 2);
+  EXPECT_TRUE(small.contains(0));
+  EXPECT_TRUE(small.contains(1));
+
+  SparseSet dup(2);
+  dup.insert_new(0);
+  dup.insert_new(0);
+  dup.insert(1);
+  EXPECT_EQ(dup.size(), 2);
+  EXPECT_FALSE(dup.contains(1));
+#endif
+}
+
+TEST(Bitmap256Test, WordBoundariesAndBoundsDefense) {
+  Bitmap256 bm;
+  EXPECT_EQ(bm.FindNextSetBit(0), -1);
+  EXPECT_EQ(bm.FindNextSetBit(255), -1);
+
+  const int bits[] = {0, 63, 64, 127, 128, 191, 192, 255};
+  for (int b : bits)
+    bm.Set(b);
+
+  for (int c = 0; c < 256; ++c) {
+    bool expected = (c == 0 || c == 63 || c == 64 || c == 127 ||
+                     c == 128 || c == 191 || c == 192 || c == 255);
+    EXPECT_EQ(bm.Test(c), expected) << "c=" << c;
+  }
+
+  EXPECT_EQ(bm.FindNextSetBit(0), 0);
+  EXPECT_EQ(bm.FindNextSetBit(1), 63);
+  EXPECT_EQ(bm.FindNextSetBit(64), 64);
+  EXPECT_EQ(bm.FindNextSetBit(65), 127);
+  EXPECT_EQ(bm.FindNextSetBit(128), 128);
+  EXPECT_EQ(bm.FindNextSetBit(129), 191);
+  EXPECT_EQ(bm.FindNextSetBit(192), 192);
+  EXPECT_EQ(bm.FindNextSetBit(193), 255);
+  EXPECT_EQ(bm.FindNextSetBit(255), 255);
+
+  bm.Clear();
+  EXPECT_FALSE(bm.Test(0));
+  EXPECT_FALSE(bm.Test(255));
+  EXPECT_EQ(bm.FindNextSetBit(0), -1);
+
+#if defined(NDEBUG)
+  bm.Set(42);
+  bm.Set(-1);
+  bm.Set(256);
+  EXPECT_FALSE(bm.Test(-1));
+  EXPECT_FALSE(bm.Test(INT_MIN));
+  EXPECT_FALSE(bm.Test(256));
+  EXPECT_FALSE(bm.Test(1000));
+  EXPECT_TRUE(bm.Test(42));
+  EXPECT_EQ(bm.FindNextSetBit(-1), -1);
+  EXPECT_EQ(bm.FindNextSetBit(INT_MIN), -1);
+  EXPECT_EQ(bm.FindNextSetBit(256), -1);
+  EXPECT_EQ(bm.FindNextSetBit(43), -1);
+#endif
 }
 
 }  // namespace re2

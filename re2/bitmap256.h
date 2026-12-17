@@ -5,8 +5,10 @@
 #ifndef RE2_BITMAP256_H_
 #define RE2_BITMAP256_H_
 
+#include <stddef.h>
 #include <stdint.h>
-#include <string.h>
+
+#include <array>
 
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
@@ -25,23 +27,31 @@ class Bitmap256 {
 
   // Clears all of the bits.
   void Clear() {
-    memset(words_, 0, sizeof words_);
+    words_.fill(0);
   }
 
   // Tests the bit with index c.
   bool Test(int c) const {
     ABSL_DCHECK_GE(c, 0);
     ABSL_DCHECK_LE(c, 255);
+    if (static_cast<unsigned int>(c) >= 256)
+      return false;
 
-    return (words_[c / 64] & (uint64_t{1} << (c % 64))) != 0;
+    size_t word = static_cast<size_t>(c) / 64;
+    unsigned int bit = static_cast<unsigned int>(c) % 64;
+    return (words_[word] & (uint64_t{1} << bit)) != 0;
   }
 
   // Sets the bit with index c.
   void Set(int c) {
     ABSL_DCHECK_GE(c, 0);
     ABSL_DCHECK_LE(c, 255);
+    if (static_cast<unsigned int>(c) >= 256)
+      return;
 
-    words_[c / 64] |= (uint64_t{1} << (c % 64));
+    size_t word = static_cast<size_t>(c) / 64;
+    unsigned int bit = static_cast<unsigned int>(c) % 64;
+    words_[word] |= uint64_t{1} << bit;
   }
 
   // Finds the next non-zero bit with index >= c.
@@ -80,7 +90,7 @@ class Bitmap256 {
 #endif
   }
 
-  uint64_t words_[4];
+  std::array<uint64_t, 4> words_;
 };
 
 }  // namespace re2
