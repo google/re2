@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <string>
 #include <utility>
@@ -552,8 +553,11 @@ bool RE2::Extract(absl::string_view text,
   if (!re.Match(text, 0, text.size(), UNANCHORED, vec, nvec))
     return false;
 
-  out->clear();
-  return re.Rewrite(out, rewrite, vec, nvec);
+  std::string tmp;
+  if (!re.Rewrite(&tmp, rewrite, vec, nvec))
+    return false;
+  *out = std::move(tmp);
+  return true;
 }
 
 std::string RE2::QuoteMeta(absl::string_view unquoted) {
@@ -1025,12 +1029,33 @@ int RE2::MaxSubmatch(absl::string_view rewrite) {
   return max;
 }
 
+static bool AliasesString(absl::string_view sv, const std::string& s) {
+  if (sv.empty() || s.empty())
+    return false;
+  std::less<const char*> lt;
+  const char* begin = s.data();
+  const char* end = begin + s.size();
+  return !lt(sv.data(), begin) && lt(sv.data(), end);
+}
+
 // Append the "rewrite" string, with backslash substitutions from "vec",
 // to string "out".
 bool RE2::Rewrite(std::string* out,
                   absl::string_view rewrite,
                   const absl::string_view* vec,
                   int veclen) const {
+  if (!out->empty()) {
+    bool aliases = AliasesString(rewrite, *out);
+    for (int i = 0; !aliases && i < veclen; i++)
+      aliases = AliasesString(vec[i], *out);
+    if (aliases) {
+      std::string tmp;
+      if (!Rewrite(&tmp, rewrite, vec, veclen))
+        return false;
+      out->append(tmp);
+      return true;
+    }
+  }
   for (const char *s = rewrite.data(), *end = s + rewrite.size();
        s < end; s++) {
     if (*s != '\\') {
