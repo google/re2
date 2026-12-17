@@ -72,10 +72,10 @@ int RE2::Set::Add(absl::string_view pattern, std::string* error) {
   RegexpStatus status;
   re2::Regexp* re = Regexp::Parse(pattern, pf, &status);
   if (re == NULL) {
-    if (error != NULL)
-      *error = status.Text();
     if (options_.log_errors())
       ABSL_LOG(ERROR) << "Error parsing '" << pattern << "': " << status.Text();
+    if (error != NULL)
+      *error = status.Text();
     return -1;
   }
 
