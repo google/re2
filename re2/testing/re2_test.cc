@@ -238,6 +238,21 @@ TEST(RE2, MaxSubmatchTooLarge) {
   ASSERT_FALSE(RE2::GlobalReplace(&s, "f(o+)", "\\1\\2"));
 }
 
+TEST(RE2, GlobalReplaceInvalidRewrite) {
+  // An invalid rewrite pattern is a syntax error.  Replace and GlobalReplace
+  // must both report failure and leave the subject unchanged instead of
+  // deleting the matched text.  See issue #738.
+  for (const char* rewrite : {"\\q", "x\\"}) {
+    std::string s = "xax";
+    ASSERT_FALSE(RE2::Replace(&s, "a", rewrite)) << " rewrite: " << rewrite;
+    ASSERT_EQ(s, "xax") << " rewrite: " << rewrite;
+
+    s = "xax";
+    ASSERT_EQ(0, RE2::GlobalReplace(&s, "a", rewrite)) << " rewrite: " << rewrite;
+    ASSERT_EQ(s, "xax") << " rewrite: " << rewrite;
+  }
+}
+
 TEST(RE2, Consume) {
   RE2 r("\\s*(\\w+)");    // matches a word, possibly proceeded by whitespace
   std::string word;
