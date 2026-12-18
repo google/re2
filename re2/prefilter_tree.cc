@@ -283,8 +283,16 @@ void PrefilterTree::RegexpsGivenStrings(
   } else {
     IntMap regexps_map(static_cast<int>(prefilter_vec_.size()));
     std::vector<int> matched_atom_ids;
-    for (size_t j = 0; j < matched_atoms.size(); j++)
-      matched_atom_ids.push_back(atom_index_to_id_[matched_atoms[j]]);
+    for (size_t j = 0; j < matched_atoms.size(); j++) {
+      // The indices come from the caller's string matching engine, so skip
+      // any that don't correspond to an atom that Compile() returned: such
+      // an index can't trigger anything in the tree anyway.
+      int atom_index = matched_atoms[j];
+      if (atom_index < 0 ||
+          atom_index >= static_cast<int>(atom_index_to_id_.size()))
+        continue;
+      matched_atom_ids.push_back(atom_index_to_id_[atom_index]);
+    }
     PropagateMatch(matched_atom_ids, &regexps_map);
     for (IntMap::const_iterator it = regexps_map.begin();
          it != regexps_map.end();

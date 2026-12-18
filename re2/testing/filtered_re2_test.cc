@@ -295,6 +295,26 @@ TEST(FilteredRE2Test, EmptyStringInStringSetBug) {
                                  "EmptyStringInStringSetBug", &v));
 }
 
+TEST(FilteredRE2Test, OutOfRangeAtomIndexBug) {
+  // Bug due to RegexpsGivenStrings() indexing atom_index_to_id_ with the
+  // atom indices as given, so an index that doesn't correspond to one of
+  // the atoms returned by Compile() read out of bounds.
+
+  FilterTestVars v;
+  int id;
+  v.f.Add("foo\\d+", v.opts, &id);
+  v.f.Compile(&v.atoms);
+  EXPECT_EQ(size_t{1}, v.atoms.size());
+
+  v.f.AllMatches("abc foo1 xyz", {-1, 1, 1 << 28}, &v.matches);
+  EXPECT_EQ(size_t{0}, v.matches.size());
+
+  // The in-range index must still trigger the regexp.
+  v.f.AllMatches("abc foo1 xyz", {1 << 28, 0}, &v.matches);
+  EXPECT_EQ(size_t{1}, v.matches.size());
+  EXPECT_EQ(id, v.matches[0]);
+}
+
 TEST(FilteredRE2Test, MoveSemantics) {
   FilterTestVars v1;
   int id;
