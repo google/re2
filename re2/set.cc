@@ -142,6 +142,13 @@ bool RE2::Set::Match(absl::string_view text, std::vector<int>* v,
     ABSL_LOG(DFATAL) << "RE2::Set::Match() called before compiling";
     return false;
   }
+  if (prog_ == nullptr) {
+    // Compile() marks the set compiled before it builds the program, so a
+    // failed compilation (typically out of memory) leaves prog_ null.
+    if (error_info != NULL)
+      error_info->kind = kOutOfMemory;
+    return false;
+  }
 #ifdef RE2_HAVE_THREAD_LOCAL
   hooks::context = NULL;
 #endif
