@@ -408,7 +408,7 @@ class _Match(object):
     joined_pieces = empty.join(pieces)
     return joined_pieces
 
-  def __getitem__(self, group):
+  def _group_index(self, group):
     if not isinstance(group, int):
       try:
         group = self._regexp.groupindex[group]
@@ -416,6 +416,10 @@ class _Match(object):
         raise IndexError('bad group name')
     if not 0 <= group <= self._regexp.groups:
       raise IndexError('bad group index')
+    return group
+
+  def __getitem__(self, group):
+    group = self._group_index(group)
     span = self._spans[group]
     if span == _NULL_SPAN:
       return None
@@ -442,19 +446,13 @@ class _Match(object):
     return dict(items)
 
   def start(self, group=0):
-    if not 0 <= group <= self._regexp.groups:
-      raise IndexError('bad group index')
-    return self._spans[group][0]
+    return self._spans[self._group_index(group)][0]
 
   def end(self, group=0):
-    if not 0 <= group <= self._regexp.groups:
-      raise IndexError('bad group index')
-    return self._spans[group][1]
+    return self._spans[self._group_index(group)][1]
 
   def span(self, group=0):
-    if not 0 <= group <= self._regexp.groups:
-      raise IndexError('bad group index')
-    return self._spans[group]
+    return self._spans[self._group_index(group)]
 
   @property
   def re(self):

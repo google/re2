@@ -405,12 +405,27 @@ class ReMatchTest(parameterized.TestCase):
 
     self.assertRaises(IndexError, match.start, -1)
     self.assertRaises(IndexError, match.start, 3)
+    self.assertRaises(IndexError, match.start, u'X')
 
     self.assertRaises(IndexError, match.end, -1)
     self.assertRaises(IndexError, match.end, 3)
+    self.assertRaises(IndexError, match.end, u'X')
 
     self.assertRaises(IndexError, match.span, -1)
     self.assertRaises(IndexError, match.span, 3)
+    self.assertRaises(IndexError, match.span, u'X')
+
+  def test_group_start_end_and_span_by_name(self):
+    match = self.MODULE.search(u'(?P<word>\\w+)-(?P<num>\\d+)', u'abc-123')
+    index = match.re.groupindex[u'num']
+
+    self.assertEqual(4, match.start(u'num'))
+    self.assertEqual(7, match.end(u'num'))
+    self.assertTupleEqual((4, 7), match.span(u'num'))
+
+    self.assertEqual(match.start(index), match.start(u'num'))
+    self.assertEqual(match.end(index), match.end(u'num'))
+    self.assertTupleEqual(match.span(index), match.span(u'num'))
 
   @parameterized.parameters(
       (u'((a)(b))((c)(d))', u'foo bar qux', None, None),
