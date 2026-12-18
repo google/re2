@@ -523,7 +523,8 @@ int RE2::GlobalReplace(std::string* str,
       p++;
       continue;
     }
-    re.Rewrite(&out, rewrite, vec, nvec);
+    if (!re.Rewrite(&out, rewrite, vec, nvec))
+      return 0;
     p = vec[0].data() + vec[0].size();
     lastend = p;
     count++;
