@@ -7,10 +7,13 @@
 
 #include "re2/prog.h"
 
+#include <stddef.h>
 #include <stdint.h>
-#include <string.h>
 
 #include <algorithm>
+#include <array>
+#include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,6 +22,7 @@
 #include "absl/log/absl_log.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "re2/bitmap256.h"
 #include "re2/pod_array.h"
 #include "re2/sparse_array.h"
@@ -44,9 +48,9 @@ void Prog::Inst::InitAlt(uint32_t out, uint32_t out1) {
 void Prog::Inst::InitByteRange(int lo, int hi, int foldcase, uint32_t out) {
   ABSL_DCHECK_EQ(out_opcode_, uint32_t{0});
   set_out_opcode(out, kInstByteRange);
-  lo_ = lo & 0xFF;
-  hi_ = hi & 0xFF;
-  hint_foldcase_ = foldcase&1;
+  lo_ = static_cast<uint8_t>(lo & 0xFF);
+  hi_ = static_cast<uint8_t>(hi & 0xFF);
+  hint_foldcase_ = static_cast<uint16_t>(foldcase & 1);
 }
 
 void Prog::Inst::InitCapture(int cap, uint32_t out) {
@@ -69,7 +73,7 @@ void Prog::Inst::InitMatch(int32_t id) {
 
 void Prog::Inst::InitNop(uint32_t out) {
   ABSL_DCHECK_EQ(out_opcode_, uint32_t{0});
-  set_opcode(kInstNop);
+  set_out_opcode(out, kInstNop);
 }
 
 void Prog::Inst::InitFail() {
@@ -133,8 +137,6 @@ Prog::Prog()
 Prog::~Prog() {
   DeleteDFA(dfa_longest_);
   DeleteDFA(dfa_first_);
-  if (prefix_foldcase_)
-    delete[] prefix_dfa_;
 }
 
 typedef SparseSet Workq;
@@ -146,8 +148,9 @@ static inline void AddToQueue(Workq* q, int id) {
 
 static std::string ProgToString(Prog* prog, Workq* q) {
   std::string s;
-  for (Workq::iterator i = q->begin(); i != q->end(); ++i) {
-    int id = *i;
+  for (size_t i = 0; i < static_cast<size_t>(q->size()); ++i) {
+    int id = absl::MakeConstSpan(
+        q->begin(), static_cast<size_t>(q->size()))[i];
     Prog::Inst* ip = prog->inst(id);
     s += absl::StrFormat("%d. %s\n", id, ip->Dump());
     AddToQueue(q, ip->out());
@@ -170,6 +173,8 @@ static std::string FlattenedProgToString(Prog* prog, int start) {
 }
 
 std::string Prog::Dump() {
+  if (size_ <= 0)
+    return "";
   if (did_flatten_)
     return FlattenedProgToString(this, start_);
 
@@ -179,6 +184,8 @@ std::string Prog::Dump() {
 }
 
 std::string Prog::DumpUnanchored() {
+  if (size_ <= 0)
+    return "";
   if (did_flatten_)
     return FlattenedProgToString(this, start_unanchored_);
 
@@ -188,14 +195,17 @@ std::string Prog::DumpUnanchored() {
 }
 
 std::string Prog::DumpByteMap() {
+  absl::Span<const uint8_t> bytemap(bytemap_);
   std::string map;
-  for (int c = 0; c < 256; c++) {
-    int b = bytemap_[c];
-    int lo = c;
-    while (c < 256-1 && bytemap_[c+1] == b)
+  for (size_t c = 0; c < bytemap.size(); c++) {
+    int b = bytemap[c];
+    size_t lo = c;
+    while (c < bytemap.size() - 1 && bytemap[c + 1] == b)
       c++;
-    int hi = c;
-    map += absl::StrFormat("[%02x-%02x] -> %d\n", lo, hi, b);
+    size_t hi = c;
+    map += absl::StrFormat("[%02x-%02x] -> %d\n",
+                           static_cast<unsigned int>(lo),
+                           static_cast<unsigned int>(hi), b);
   }
   return map;
 }
@@ -228,14 +238,18 @@ static bool IsMatch(Prog* prog, Prog::Inst* ip) {
 
 // Peep-hole optimizer.
 void Prog::Optimize() {
+  if (size_ <= 0)
+    return;
+
   Workq q(size_);
 
   // Eliminate nops.  Most are taken out during compilation
   // but a few are hard to avoid.
   q.clear();
   AddToQueue(&q, start_);
-  for (Workq::iterator i = q.begin(); i != q.end(); ++i) {
-    int id = *i;
+  for (size_t i = 0; i < static_cast<size_t>(q.size()); ++i) {
+    int id = absl::MakeConstSpan(
+        q.begin(), static_cast<size_t>(q.size()))[i];
 
     Inst* ip = inst(id);
     int j = ip->out();
@@ -251,7 +265,7 @@ void Prog::Optimize() {
       while (j != 0 && (jp=inst(j))->opcode() == kInstNop) {
         j = jp->out();
       }
-      ip->out1_ = j;
+      ip->out1_ = static_cast<uint32_t>(j);
       AddToQueue(&q, ip->out1());
     }
   }
@@ -265,8 +279,9 @@ void Prog::Optimize() {
   // Rewrite Alt to AltMatch.
   q.clear();
   AddToQueue(&q, start_);
-  for (Workq::iterator i = q.begin(); i != q.end(); ++i) {
-    int id = *i;
+  for (size_t i = 0; i < static_cast<size_t>(q.size()); ++i) {
+    int id = absl::MakeConstSpan(
+        q.begin(), static_cast<size_t>(q.size()))[i];
     Inst* ip = inst(id);
     AddToQueue(&q, ip->out());
     if (ip->opcode() == kInstAlt)
@@ -291,31 +306,41 @@ void Prog::Optimize() {
 }
 
 uint32_t Prog::EmptyFlags(absl::string_view text, const char* p) {
-  int flags = 0;
+  const char* const begin = text.data();
+  const char* const end = EndPtr(text);
+  ABSL_DCHECK(!std::less<const char*>()(p, begin));
+  ABSL_DCHECK(!std::greater<const char*>()(p, end));
+  if (std::less<const char*>()(p, begin) ||
+      std::greater<const char*>()(p, end)) {
+    return kEmptyNonWordBoundary;
+  }
+  const size_t pos = static_cast<size_t>(p - begin);
+  uint32_t flags = 0;
 
   // ^ and \A
-  if (p == text.data())
+  if (pos == 0)
     flags |= kEmptyBeginText | kEmptyBeginLine;
-  else if (p[-1] == '\n')
+  else if (text[pos - 1] == '\n')
     flags |= kEmptyBeginLine;
 
   // $ and \z
-  if (p == text.data() + text.size())
+  if (pos == text.size())
     flags |= kEmptyEndText | kEmptyEndLine;
-  else if (p < text.data() + text.size() && p[0] == '\n')
+  else if (text[pos] == '\n')
     flags |= kEmptyEndLine;
 
   // \b and \B
-  if (p == text.data() && p == text.data() + text.size()) {
+  if (text.empty()) {
     // no word boundary here
-  } else if (p == text.data()) {
-    if (IsWordChar(p[0]))
+  } else if (pos == 0) {
+    if (IsWordChar(static_cast<uint8_t>(text[0])))
       flags |= kEmptyWordBoundary;
-  } else if (p == text.data() + text.size()) {
-    if (IsWordChar(p[-1]))
+  } else if (pos == text.size()) {
+    if (IsWordChar(static_cast<uint8_t>(text[pos - 1])))
       flags |= kEmptyWordBoundary;
   } else {
-    if (IsWordChar(p[-1]) != IsWordChar(p[0]))
+    if (IsWordChar(static_cast<uint8_t>(text[pos - 1])) !=
+        IsWordChar(static_cast<uint8_t>(text[pos])))
       flags |= kEmptyWordBoundary;
   }
   if (!(flags & kEmptyWordBoundary))
@@ -353,13 +378,13 @@ class ByteMapBuilder {
 
   void Mark(int lo, int hi);
   void Merge();
-  void Build(uint8_t* bytemap, int* bytemap_range);
+  void Build(absl::Span<uint8_t> bytemap, int* bytemap_range);
 
  private:
   int Recolor(int oldcolor);
 
   Bitmap256 splits_;
-  int colors_[256];
+  std::array<int, 256> colors_{};
   int nextcolor_;
   std::vector<std::pair<int, int>> colormap_;
   std::vector<std::pair<int, int>> ranges_;
@@ -374,6 +399,8 @@ void ByteMapBuilder::Mark(int lo, int hi) {
   ABSL_DCHECK_LE(lo, 255);
   ABSL_DCHECK_LE(hi, 255);
   ABSL_DCHECK_LE(lo, hi);
+  if (lo < 0 || hi > 255 || lo > hi)
+    return;
 
   // Ignore any [0-255] ranges. They cause us to recolor every range, which
   // has no effect on the eventual result and is therefore a waste of time.
@@ -387,43 +414,52 @@ void ByteMapBuilder::Merge() {
   for (std::vector<std::pair<int, int>>::const_iterator it = ranges_.begin();
        it != ranges_.end();
        ++it) {
-    int lo = it->first-1;
+    int lo = it->first - 1;
     int hi = it->second;
 
     if (0 <= lo && !splits_.Test(lo)) {
       splits_.Set(lo);
-      int next = splits_.FindNextSetBit(lo+1);
-      colors_[lo] = colors_[next];
+      int next = splits_.FindNextSetBit(lo + 1);
+      if (next >= 0)
+        colors_[static_cast<size_t>(lo)] = colors_[static_cast<size_t>(next)];
     }
     if (!splits_.Test(hi)) {
       splits_.Set(hi);
-      int next = splits_.FindNextSetBit(hi+1);
-      colors_[hi] = colors_[next];
+      int next = splits_.FindNextSetBit(hi + 1);
+      if (next >= 0)
+        colors_[static_cast<size_t>(hi)] = colors_[static_cast<size_t>(next)];
     }
 
-    int c = lo+1;
+    int c = lo + 1;
     while (c < 256) {
       int next = splits_.FindNextSetBit(c);
-      colors_[next] = Recolor(colors_[next]);
+      if (next < 0)
+        break;
+      size_t idx = static_cast<size_t>(next);
+      colors_[idx] = Recolor(colors_[idx]);
       if (next == hi)
         break;
-      c = next+1;
+      c = next + 1;
     }
   }
   colormap_.clear();
   ranges_.clear();
 }
 
-void ByteMapBuilder::Build(uint8_t* bytemap, int* bytemap_range) {
+void ByteMapBuilder::Build(absl::Span<uint8_t> bytemap, int* bytemap_range) {
+  ABSL_DCHECK_EQ(bytemap.size(), size_t{256});
   // Assign byte classes numbered from 0.
   nextcolor_ = 0;
 
   int c = 0;
   while (c < 256) {
     int next = splits_.FindNextSetBit(c);
-    uint8_t b = static_cast<uint8_t>(Recolor(colors_[next]));
+    if (next < 0)
+      break;
+    uint8_t b =
+        static_cast<uint8_t>(Recolor(colors_[static_cast<size_t>(next)]));
     while (c <= next) {
-      bytemap[c] = b;
+      bytemap[static_cast<size_t>(c)] = b;
       c++;
     }
   }
@@ -482,8 +518,9 @@ void Prog::ComputeByteMap() {
       // If this Inst is not the last Inst in its list AND the next Inst is
       // also a ByteRange AND the Insts have the same out, defer the merge.
       if (!ip->last() &&
-          inst(id+1)->opcode() == kInstByteRange &&
-          ip->out() == inst(id+1)->out())
+          id + 1 < size() &&
+          inst(id + 1)->opcode() == kInstByteRange &&
+          ip->out() == inst(id + 1)->out())
         continue;
       builder.Merge();
     } else if (ip->opcode() == kInstEmptyWidth) {
@@ -515,12 +552,13 @@ void Prog::ComputeByteMap() {
     }
   }
 
-  builder.Build(bytemap_, &bytemap_range_);
+  builder.Build(absl::MakeSpan(bytemap_), &bytemap_range_);
 
   if ((0)) {  // For debugging, use trivial bytemap.
     ABSL_LOG(ERROR) << "Using trivial bytemap.";
-    for (int i = 0; i < 256; i++)
-      bytemap_[i] = static_cast<uint8_t>(i);
+    absl::Span<uint8_t> bytemap(bytemap_);
+    for (size_t i = 0; i < bytemap.size(); i++)
+      bytemap[i] = static_cast<uint8_t>(i);
     bytemap_range_ = 256;
   }
 }
@@ -561,7 +599,7 @@ void Prog::ComputeByteMap() {
 // instruction is marked as such. After all of the "lists" have been produced,
 // a pass over their instructions remaps their successors to bytecode offsets.
 void Prog::Flatten() {
-  if (did_flatten_)
+  if (did_flatten_ || size_ <= 0)
     return;
   did_flatten_ = true;
 
@@ -569,7 +607,7 @@ void Prog::Flatten() {
   // that we call in loops because they would thrash the heap otherwise.
   SparseSet reachable(size());
   std::vector<int> stk;
-  stk.reserve(size());
+  stk.reserve(static_cast<size_t>(size()));
 
   // First pass: Marks "successor roots" and predecessors.
   // Builds the mapping from inst-ids to root-ids.
@@ -581,47 +619,48 @@ void Prog::Flatten() {
   // Second pass: Marks "dominator roots".
   SparseArray<int> sorted(rootmap);
   std::sort(sorted.begin(), sorted.end(), sorted.less);
-  for (SparseArray<int>::const_iterator i = sorted.end() - 1;
-       i != sorted.begin();
-       --i) {
-    if (i->index() != start_unanchored() && i->index() != start())
-      MarkDominator(i->index(), &rootmap, &predmap, &predvec, &reachable, &stk);
+  absl::Span<const SparseArray<int>::IndexValue> sorted_span(
+      sorted.begin(), static_cast<size_t>(sorted.size()));
+  for (size_t idx = sorted_span.size(); idx > 1; --idx) {
+    int inst_id = sorted_span[idx - 1].index();
+    if (inst_id != start_unanchored() && inst_id != start())
+      MarkDominator(inst_id, &rootmap, &predmap, &predvec, &reachable, &stk);
   }
 
   // Third pass: Emits "lists". Remaps outs to root-ids.
   // Builds the mapping from root-ids to flat-ids.
-  std::vector<int> flatmap(rootmap.size());
+  std::vector<int> flatmap(static_cast<size_t>(rootmap.size()));
   std::vector<Inst> flat;
-  flat.reserve(size());
-  for (SparseArray<int>::const_iterator i = rootmap.begin();
-       i != rootmap.end();
-       ++i) {
-    flatmap[i->value()] = static_cast<int>(flat.size());
-    EmitList(i->index(), &rootmap, &flat, &reachable, &stk);
+  flat.reserve(static_cast<size_t>(size()));
+  for (const auto& entry :
+       absl::MakeConstSpan(rootmap.begin(),
+                           static_cast<size_t>(rootmap.size()))) {
+    size_t root_idx = static_cast<size_t>(entry.value());
+    flatmap[root_idx] = static_cast<int>(flat.size());
+    EmitList(entry.index(), &rootmap, &flat, &reachable, &stk);
     flat.back().set_last();
     // We have the bounds of the "list", so this is the
     // most convenient point at which to compute hints.
-    ComputeHints(&flat, flatmap[i->value()], static_cast<int>(flat.size()));
+    ComputeHints(&flat, flatmap[root_idx], static_cast<int>(flat.size()));
   }
 
   list_count_ = static_cast<int>(flatmap.size());
-  for (int i = 0; i < kNumInst; i++)
-    inst_count_[i] = 0;
+  inst_count_.fill(0);
 
   // Fourth pass: Remaps outs to flat-ids.
   // Counts instructions by opcode.
-  for (int id = 0; id < static_cast<int>(flat.size()); id++) {
+  for (size_t id = 0; id < flat.size(); id++) {
     Inst* ip = &flat[id];
     if (ip->opcode() != kInstAltMatch)  // handled in EmitList()
-      ip->set_out(flatmap[ip->out()]);
-    inst_count_[ip->opcode()]++;
+      ip->set_out(flatmap[static_cast<size_t>(ip->out())]);
+    inst_count_[static_cast<size_t>(ip->opcode())]++;
   }
 
 #if !defined(NDEBUG)
   // Address a `-Wunused-but-set-variable' warning from Clang 13.x.
   size_t total = 0;
-  for (int i = 0; i < kNumInst; i++)
-    total += inst_count_[i];
+  for (int count : inst_count_)
+    total += static_cast<size_t>(count);
   ABSL_CHECK_EQ(total, flat.size());
 #endif
 
@@ -639,22 +678,33 @@ void Prog::Flatten() {
   // Finally, replace the old instructions with the new instructions.
   size_ = static_cast<int>(flat.size());
   inst_ = PODArray<Inst>(size_);
-  memmove(inst_.data(), flat.data(), size_*sizeof inst_[0]);
+  std::copy(flat.begin(), flat.end(),
+            absl::MakeSpan(inst_.data(), static_cast<size_t>(size_)).begin());
 
   // Populate the list heads for BitState.
   // 512 instructions limits the memory footprint to 1KiB.
   if (size_ <= 512) {
     list_heads_ = PODArray<uint16_t>(size_);
-    // 0xFF makes it more obvious if we try to look up a non-head.
-    memset(list_heads_.data(), 0xFF, size_*sizeof list_heads_[0]);
-    for (int i = 0; i < list_count_; ++i)
-      list_heads_[flatmap[i]] = i;
+    absl::Span<uint16_t> heads(list_heads_.data(),
+                               static_cast<size_t>(size_));
+    // 0xFFFF makes it more obvious if we try to look up a non-head.
+    std::fill(heads.begin(), heads.end(), uint16_t{0xFFFF});
+    for (int i = 0; i < list_count_; ++i) {
+      heads[static_cast<size_t>(flatmap[static_cast<size_t>(i)])] =
+          static_cast<uint16_t>(i);
+    }
   }
 
   // BitState allocates a bitmap of size list_count_ * (text.size()+1)
   // for tracking pairs of possibilities that it has already explored.
-  const size_t kBitStateBitmapMaxSize = 256*1024;  // max size in bits
-  bit_state_text_max_size_ = kBitStateBitmapMaxSize / list_count_ - 1;
+  const size_t kBitStateBitmapMaxSize = 256 * 1024;  // max size in bits
+  if (list_count_ > 0 &&
+      static_cast<size_t>(list_count_) <= kBitStateBitmapMaxSize) {
+    bit_state_text_max_size_ =
+        kBitStateBitmapMaxSize / static_cast<size_t>(list_count_) - 1;
+  } else {
+    bit_state_text_max_size_ = 0;
+  }
 }
 
 void Prog::MarkSuccessors(SparseArray<int>* rootmap,
@@ -695,7 +745,8 @@ void Prog::MarkSuccessors(SparseArray<int>* rootmap,
             predmap->set_new(out, static_cast<int>(predvec->size()));
             predvec->emplace_back();
           }
-          (*predvec)[predmap->get_existing(out)].emplace_back(id);
+          (*predvec)[static_cast<size_t>(predmap->get_existing(out))]
+              .emplace_back(id);
         }
         stk->push_back(ip->out1());
         id = ip->out();
@@ -768,12 +819,11 @@ void Prog::MarkDominator(int root, SparseArray<int>* rootmap,
     }
   }
 
-  for (SparseSet::const_iterator i = reachable->begin();
-       i != reachable->end();
-       ++i) {
-    int id = *i;
+  for (int id : absl::MakeConstSpan(
+           reachable->begin(), static_cast<size_t>(reachable->size()))) {
     if (predmap->has_index(id)) {
-      for (int pred : (*predvec)[predmap->get_existing(id)]) {
+      for (int pred :
+           (*predvec)[static_cast<size_t>(predmap->get_existing(id))]) {
         if (!reachable->contains(pred)) {
           // id has a predecessor that cannot be reached from root!
           // Therefore, id must be a "root" too - mark it as such.
@@ -829,8 +879,7 @@ void Prog::EmitList(int root, SparseArray<int>* rootmap,
       case kInstByteRange:
       case kInstCapture:
       case kInstEmptyWidth:
-        flat->emplace_back();
-        memmove(&flat->back(), ip, sizeof *ip);
+        flat->push_back(*ip);
         flat->back().set_out(rootmap->get_existing(ip->out()));
         break;
 
@@ -840,8 +889,7 @@ void Prog::EmitList(int root, SparseArray<int>* rootmap,
 
       case kInstMatch:
       case kInstFail:
-        flat->emplace_back();
-        memmove(&flat->back(), ip, sizeof *ip);
+        flat->push_back(*ip);
         break;
     }
   }
@@ -856,13 +904,22 @@ void Prog::EmitList(int root, SparseArray<int>* rootmap,
 // between instructions. Iterating backwards over [begin, end) is guaranteed to
 // identify the nearest conflict (if any) with only linear complexity.
 void Prog::ComputeHints(std::vector<Inst>* flat, int begin, int end) {
+  ABSL_DCHECK(flat != NULL);
+  ABSL_DCHECK_GE(begin, 0);
+  ABSL_DCHECK_LE(begin, end);
+  ABSL_DCHECK_LE(static_cast<size_t>(end), flat->size());
+  if (flat == NULL || begin < 0 || end < begin ||
+      static_cast<size_t>(end) > flat->size()) {
+    return;
+  }
+
   Bitmap256 splits;
-  int colors[256];
+  std::array<int, 256> colors{};
 
   bool dirty = false;
   for (int id = end; id >= begin; --id) {
     if (id == end ||
-        (*flat)[id].opcode() != kInstByteRange) {
+        (*flat)[static_cast<size_t>(id)].opcode() != kInstByteRange) {
       if (dirty) {
         dirty = false;
         splits.Clear();
@@ -885,29 +942,34 @@ void Prog::ComputeHints(std::vector<Inst>* flat, int begin, int end) {
 
       if (0 <= lo && !splits.Test(lo)) {
         splits.Set(lo);
-        int next = splits.FindNextSetBit(lo+1);
-        colors[lo] = colors[next];
+        int next = splits.FindNextSetBit(lo + 1);
+        if (next >= 0)
+          colors[static_cast<size_t>(lo)] = colors[static_cast<size_t>(next)];
       }
       if (!splits.Test(hi)) {
         splits.Set(hi);
-        int next = splits.FindNextSetBit(hi+1);
-        colors[hi] = colors[next];
+        int next = splits.FindNextSetBit(hi + 1);
+        if (next >= 0)
+          colors[static_cast<size_t>(hi)] = colors[static_cast<size_t>(next)];
       }
 
-      int c = lo+1;
+      int c = lo + 1;
       while (c < 256) {
         int next = splits.FindNextSetBit(c);
+        if (next < 0)
+          break;
+        size_t idx = static_cast<size_t>(next);
         // Ratchet backwards...
-        first = std::min(first, colors[next]);
+        first = std::min(first, colors[idx]);
         // Recolor with id - because it's the new nearest conflict!
-        colors[next] = id;
+        colors[idx] = id;
         if (next == hi)
           break;
-        c = next+1;
+        c = next + 1;
       }
     };
 
-    Inst* ip = &(*flat)[id];
+    Inst* ip = &(*flat)[static_cast<size_t>(id)];
     int lo = ip->lo();
     int hi = ip->hi();
     Recolor(lo, hi);
@@ -927,7 +989,7 @@ void Prog::ComputeHints(std::vector<Inst>* flat, int begin, int end) {
 
     if (first != end) {
       uint16_t hint = static_cast<uint16_t>(std::min(first - id, 32767));
-      ip->hint_foldcase_ |= hint<<1;
+      ip->hint_foldcase_ |= static_cast<uint16_t>(hint << 1);
     }
   }
 }
@@ -938,10 +1000,20 @@ static const size_t kShiftDFAFinal = 9;
 
 // This function takes the prefix as std::string (i.e. not const std::string&
 // as normal) because it's going to clobber it, so a temporary is convenient.
-static uint64_t* BuildShiftDFA(std::string prefix) {
+static std::unique_ptr<std::array<uint64_t, 256>> BuildShiftDFA(
+    std::string prefix) {
+  // Normalise ASCII uppercase letters to lowercase so that direct callers
+  // passing mixed-case prefixes cannot collide in the packed transition table.
+  for (char& ch : prefix) {
+    if ('A' <= ch && ch <= 'Z')
+      ch += 'a' - 'A';
+  }
+
   // This constant is for convenience now and also for correctness later when
   // we clobber the prefix, but still need to know how long it was initially.
   const size_t size = prefix.size();
+  ABSL_DCHECK_GT(size, size_t{0});
+  ABSL_DCHECK_LE(size, kShiftDFAFinal);
 
   // Construct the NFA.
   // The table is indexed by input byte; each element is a bitfield of states
@@ -950,13 +1022,13 @@ static uint64_t* BuildShiftDFA(std::string prefix) {
   // always ((ncurr << 1) | 1). Intersecting the reachability bitfields gives
   // the bitfield of the next states reached by stepping over the input byte.
   // Credits for this technique: the Hyperscan paper by Geoff Langdale et al.
-  uint16_t nfa[256]{};
+  std::array<uint16_t, 256> nfa{};
   for (size_t i = 0; i < size; ++i) {
-    uint8_t b = prefix[i];
-    nfa[b] |= 1 << (i+1);
+    uint8_t b = static_cast<uint8_t>(prefix[i]);
+    nfa[b] |= static_cast<uint16_t>(1u << (i + 1));
   }
   // This is the `\C*?` for unanchored search.
-  for (int b = 0; b < 256; ++b)
+  for (size_t b = 0; b < 256; ++b)
     nfa[b] |= 1;
 
   // This maps from DFA state to NFA states; the reverse mapping is used when
@@ -964,13 +1036,13 @@ static uint64_t* BuildShiftDFA(std::string prefix) {
   // The "Shift DFA" technique limits this to ten states when using uint64_t;
   // to allow for the initial state, we use at most nine bytes of the prefix.
   // That same limit is also why uint16_t is sufficient for the NFA bitfield.
-  uint16_t states[kShiftDFAFinal+1]{};
+  std::array<uint16_t, kShiftDFAFinal + 1> states{};
   states[0] = 1;
   for (size_t dcurr = 0; dcurr < size; ++dcurr) {
-    uint8_t b = prefix[dcurr];
+    uint8_t b = static_cast<uint8_t>(prefix[dcurr]);
     uint16_t ncurr = states[dcurr];
-    uint16_t nnext = nfa[b] & ((ncurr << 1) | 1);
-    size_t dnext = dcurr+1;
+    uint16_t nnext = static_cast<uint16_t>(nfa[b] & ((ncurr << 1) | 1));
+    size_t dnext = dcurr + 1;
     if (dnext == size)
       dnext = kShiftDFAFinal;
     states[dnext] = nnext;
@@ -986,41 +1058,53 @@ static uint64_t* BuildShiftDFA(std::string prefix) {
   // array of uint6_t; each array value will be multiplied by six in order to
   // avoid having to do so later in the hot loop as well as masking/shifting.
   // Credits for this technique: "Shift-based DFAs" on GitHub by Per Vognsen.
-  uint64_t* dfa = new uint64_t[256]{};
+  auto dfa = std::make_unique<std::array<uint64_t, 256>>();
+  dfa->fill(0);
   // Record a transition from each state for each of the bytes of the prefix.
   // Note that all other input bytes go back to the initial state by default.
   for (size_t dcurr = 0; dcurr < size; ++dcurr) {
-    for (uint8_t b : prefix) {
+    for (char ch : prefix) {
+      uint8_t b = static_cast<uint8_t>(ch);
       uint16_t ncurr = states[dcurr];
-      uint16_t nnext = nfa[b] & ((ncurr << 1) | 1);
+      uint16_t nnext = static_cast<uint16_t>(nfa[b] & ((ncurr << 1) | 1));
       size_t dnext = 0;
-      while (states[dnext] != nnext)
+      while (dnext < kShiftDFAFinal && states[dnext] != nnext)
         ++dnext;
-      dfa[b] |= static_cast<uint64_t>(dnext * 6) << (dcurr * 6);
+      ABSL_DCHECK_EQ(states[dnext], nnext);
+      (*dfa)[b] |= static_cast<uint64_t>(dnext * 6) << (dcurr * 6);
       // Convert ASCII letters to uppercase and record the extra transitions.
-      // Note that ASCII letters are guaranteed to be lowercase at this point
-      // because that's how the parser normalises them. #FunFact: 'k' and 's'
-      // match U+212A and U+017F, respectively, so they won't occur here when
-      // using UTF-8 encoding because the parser will emit character classes.
+      // Note that ASCII letters are guaranteed to be lowercase at this point.
+      // #FunFact: 'k' and 's' match U+212A and U+017F, respectively, so they
+      // won't occur here when using UTF-8 encoding because the parser will
+      // emit character classes.
       if ('a' <= b && b <= 'z') {
         b -= 'a' - 'A';
-        dfa[b] |= static_cast<uint64_t>(dnext * 6) << (dcurr * 6);
+        (*dfa)[b] |= static_cast<uint64_t>(dnext * 6) << (dcurr * 6);
       }
     }
   }
   // This lets the final state "saturate", which will matter for performance:
   // in the hot loop, we check for a match only at the end of each iteration,
   // so we must keep signalling the match until we get around to checking it.
-  for (int b = 0; b < 256; ++b)
-    dfa[b] |= static_cast<uint64_t>(kShiftDFAFinal * 6) << (kShiftDFAFinal * 6);
+  for (size_t b = 0; b < 256; ++b) {
+    (*dfa)[b] |=
+        static_cast<uint64_t>(kShiftDFAFinal * 6) << (kShiftDFAFinal * 6);
+  }
 
   return dfa;
 }
 
 void Prog::ConfigurePrefixAccel(const std::string& prefix,
                                 bool prefix_foldcase) {
-  prefix_foldcase_ = prefix_foldcase;
+  prefix_dfa_.reset();
+  prefix_foldcase_ = false;
   prefix_size_ = prefix.size();
+  if (prefix_size_ == 0) {
+    prefix_front_ = 0;
+    prefix_back_ = 0;
+    return;
+  }
+  prefix_foldcase_ = prefix_foldcase;
   if (prefix_foldcase_) {
     // Use PrefixAccel_ShiftDFA().
     // ... and no more than nine bytes of the prefix. (See above for details.)
@@ -1028,43 +1112,48 @@ void Prog::ConfigurePrefixAccel(const std::string& prefix,
     prefix_dfa_ = BuildShiftDFA(prefix.substr(0, prefix_size_));
   } else if (prefix_size_ != 1) {
     // Use PrefixAccel_FrontAndBack().
-    prefix_front_ = prefix.front();
-    prefix_back_ = prefix.back();
+    prefix_front_ = static_cast<unsigned char>(prefix.front());
+    prefix_back_ = static_cast<unsigned char>(prefix.back());
   } else {
     // Use memchr(3).
-    prefix_front_ = prefix.front();
+    prefix_front_ = static_cast<unsigned char>(prefix.front());
+    prefix_back_ = prefix_front_;
   }
 }
 
 const void* Prog::PrefixAccel_ShiftDFA(const void* data, size_t size) {
-  if (size < prefix_size_)
+  if (prefix_size_ == 0 || size < prefix_size_ || prefix_dfa_ == nullptr)
     return NULL;
 
+  const std::array<uint64_t, 256>& dfa = *prefix_dfa_;
+  const absl::Span<const uint8_t> all(
+      reinterpret_cast<const uint8_t*>(data), size);
+  const size_t aligned = size & ~size_t{7};
   uint64_t curr = 0;
 
   // At the time of writing, rough benchmarks on a Broadwell machine showed
   // that this unroll factor (i.e. eight) achieves a speedup factor of two.
-  if (size >= 8) {
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
-    const uint8_t* endp = p + (size&~7);
+  if (aligned != 0) {
+    absl::Span<const uint8_t> chunk = all.subspan(0, aligned);
+    const uint8_t* const endp = all.subspan(aligned).data();
     do {
-      uint8_t b0 = p[0];
-      uint8_t b1 = p[1];
-      uint8_t b2 = p[2];
-      uint8_t b3 = p[3];
-      uint8_t b4 = p[4];
-      uint8_t b5 = p[5];
-      uint8_t b6 = p[6];
-      uint8_t b7 = p[7];
+      uint8_t b0 = chunk[0];
+      uint8_t b1 = chunk[1];
+      uint8_t b2 = chunk[2];
+      uint8_t b3 = chunk[3];
+      uint8_t b4 = chunk[4];
+      uint8_t b5 = chunk[5];
+      uint8_t b6 = chunk[6];
+      uint8_t b7 = chunk[7];
 
-      uint64_t next0 = prefix_dfa_[b0];
-      uint64_t next1 = prefix_dfa_[b1];
-      uint64_t next2 = prefix_dfa_[b2];
-      uint64_t next3 = prefix_dfa_[b3];
-      uint64_t next4 = prefix_dfa_[b4];
-      uint64_t next5 = prefix_dfa_[b5];
-      uint64_t next6 = prefix_dfa_[b6];
-      uint64_t next7 = prefix_dfa_[b7];
+      uint64_t next0 = dfa[b0];
+      uint64_t next1 = dfa[b1];
+      uint64_t next2 = dfa[b2];
+      uint64_t next3 = dfa[b3];
+      uint64_t next4 = dfa[b4];
+      uint64_t next5 = dfa[b5];
+      uint64_t next6 = dfa[b6];
+      uint64_t next7 = dfa[b7];
 
       uint64_t curr0 = next0 >> (curr  & 63);
       uint64_t curr1 = next1 >> (curr0 & 63);
@@ -1080,31 +1169,28 @@ const void* Prog::PrefixAccel_ShiftDFA(const void* data, size_t size) {
         // the preceding lines caused Clang to clutter the hot loop computing
         // them - even though they aren't actually needed for shifting! Hence
         // these rewritten conditions, which achieve a speedup factor of two.
-        if (((curr7-curr0) & 63) == 0) return p+1-prefix_size_;
-        if (((curr7-curr1) & 63) == 0) return p+2-prefix_size_;
-        if (((curr7-curr2) & 63) == 0) return p+3-prefix_size_;
-        if (((curr7-curr3) & 63) == 0) return p+4-prefix_size_;
-        if (((curr7-curr4) & 63) == 0) return p+5-prefix_size_;
-        if (((curr7-curr5) & 63) == 0) return p+6-prefix_size_;
-        if (((curr7-curr6) & 63) == 0) return p+7-prefix_size_;
-        if (((curr7-curr7) & 63) == 0) return p+8-prefix_size_;
+        const size_t off = static_cast<size_t>(chunk.data() - all.data());
+        if (((curr7 - curr0) & 63) == 0) return &all[off + 1 - prefix_size_];
+        if (((curr7 - curr1) & 63) == 0) return &all[off + 2 - prefix_size_];
+        if (((curr7 - curr2) & 63) == 0) return &all[off + 3 - prefix_size_];
+        if (((curr7 - curr3) & 63) == 0) return &all[off + 4 - prefix_size_];
+        if (((curr7 - curr4) & 63) == 0) return &all[off + 5 - prefix_size_];
+        if (((curr7 - curr5) & 63) == 0) return &all[off + 6 - prefix_size_];
+        if (((curr7 - curr6) & 63) == 0) return &all[off + 7 - prefix_size_];
+        if (((curr7 - curr7) & 63) == 0) return &all[off + 8 - prefix_size_];
       }
 
       curr = curr7;
-      p += 8;
-    } while (p != endp);
-    data = p;
-    size = size&7;
+      chunk.remove_prefix(8);
+    } while (chunk.data() != endp);
   }
 
-  const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
-  const uint8_t* endp = p + size;
-  while (p != endp) {
-    uint8_t b = *p++;
-    uint64_t next = prefix_dfa_[b];
+  for (size_t i = aligned; i < size; ++i) {
+    uint8_t b = all[i];
+    uint64_t next = dfa[b];
     curr = next >> (curr & 63);
     if ((curr & 63) == kShiftDFAFinal * 6)
-      return p-prefix_size_;
+      return &all[i + 1 - prefix_size_];
   }
   return NULL;
 }
@@ -1135,47 +1221,53 @@ static int FindLSBSet(uint32_t n) {
 
 const void* Prog::PrefixAccel_FrontAndBack(const void* data, size_t size) {
   ABSL_DCHECK_GE(prefix_size_, size_t{2});
-  if (size < prefix_size_)
+  if (prefix_size_ < 2 || size < prefix_size_)
     return NULL;
+  const absl::string_view text(reinterpret_cast<const char*>(data), size);
   // Don't bother searching the last prefix_size_-1 bytes for prefix_front_.
   // This also means that probing for prefix_back_ doesn't go out of bounds.
-  size -= prefix_size_-1;
+  const size_t search_len = size - (prefix_size_ - 1);
+  size_t pos = 0;
 
 #if defined(__AVX2__)
   // Use AVX2 to look for prefix_front_ and prefix_back_ 32 bytes at a time.
-  if (size >= sizeof(__m256i)) {
-    const __m256i* fp = reinterpret_cast<const __m256i*>(
-        reinterpret_cast<const char*>(data));
-    const __m256i* bp = reinterpret_cast<const __m256i*>(
-        reinterpret_cast<const char*>(data) + prefix_size_-1);
-    const __m256i* endfp = fp + size/sizeof(__m256i);
-    const __m256i f_set1 = _mm256_set1_epi8(prefix_front_);
-    const __m256i b_set1 = _mm256_set1_epi8(prefix_back_);
+  const size_t end_vec = search_len - (search_len % sizeof(__m256i));
+  if (end_vec != 0) {
+    const __m256i f_set1 =
+        _mm256_set1_epi8(static_cast<char>(prefix_front_));
+    const __m256i b_set1 =
+        _mm256_set1_epi8(static_cast<char>(prefix_back_));
     do {
-      const __m256i f_loadu = _mm256_loadu_si256(fp++);
-      const __m256i b_loadu = _mm256_loadu_si256(bp++);
+      const __m256i f_loadu = _mm256_loadu_si256(
+          reinterpret_cast<const __m256i*>(&text[pos]));
+      const __m256i b_loadu = _mm256_loadu_si256(
+          reinterpret_cast<const __m256i*>(&text[pos + prefix_size_ - 1]));
       const __m256i f_cmpeq = _mm256_cmpeq_epi8(f_set1, f_loadu);
       const __m256i b_cmpeq = _mm256_cmpeq_epi8(b_set1, b_loadu);
       const int fb_testz = _mm256_testz_si256(f_cmpeq, b_cmpeq);
       if (fb_testz == 0) {  // ZF: 1 means zero, 0 means non-zero.
         const __m256i fb_and = _mm256_and_si256(f_cmpeq, b_cmpeq);
         const int fb_movemask = _mm256_movemask_epi8(fb_and);
-        const int fb_ctz = FindLSBSet(fb_movemask);
-        return reinterpret_cast<const char*>(fp-1) + fb_ctz;
+        const int fb_ctz = FindLSBSet(static_cast<uint32_t>(fb_movemask));
+        return &text[pos + static_cast<size_t>(fb_ctz)];
       }
-    } while (fp != endfp);
-    data = fp;
-    size = size%sizeof(__m256i);
+      pos += sizeof(__m256i);
+    } while (pos != end_vec);
   }
 #endif
 
-  const char* p0 = reinterpret_cast<const char*>(data);
-  for (const char* p = p0;; p++) {
-    ABSL_DCHECK_GE(size, static_cast<size_t>(p-p0));
-    p = reinterpret_cast<const char*>(memchr(p, prefix_front_, size - (p-p0)));
-    if (p == NULL || p[prefix_size_-1] == prefix_back_)
-      return p;
+  const absl::string_view search_view(text.data(), search_len);
+  const char front = static_cast<char>(prefix_front_);
+  const char back = static_cast<char>(prefix_back_);
+  while (pos < search_len) {
+    pos = search_view.find(front, pos);
+    if (pos == absl::string_view::npos)
+      return NULL;
+    if (text[pos + prefix_size_ - 1] == back)
+      return &text[pos];
+    ++pos;
   }
+  return NULL;
 }
 
 }  // namespace re2
