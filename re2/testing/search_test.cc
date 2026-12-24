@@ -3,12 +3,21 @@
 // license that can be found in the LICENSE file.
 
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 
+#include <limits>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
 #include "absl/base/macros.h"
+#include "absl/strings/string_view.h"
 #include "gtest/gtest.h"
+#include "re2/prog.h"
+#include "re2/regexp.h"
+#include "re2/sparse_array.h"
 #include "re2/testing/exhaustive_tester.h"
 #include "re2/testing/tester.h"
 
@@ -333,6 +342,214 @@ TEST(Regexp, SearchTests) {
     }
   }
   EXPECT_EQ(failures, 0);
+}
+
+static std::unique_ptr<Prog> CompileTestProg(const std::string& pattern) {
+  Regexp* re = Regexp::Parse(pattern, Regexp::LikePerl, NULL);
+  if (re == NULL)
+    return nullptr;
+  std::unique_ptr<Prog> prog(re->CompileToProg(0));
+  re->Decref();
+  return prog;
+}
+
+TEST(BitStateHardening, EmptyAndLargeProgAndInvalidArgs) {
+  absl::string_view text = "a";
+  absl::string_view m;
+
+  // Empty Prog has start() == 0 and list_heads() == NULL.
+  Prog empty_prog;
+  EXPECT_FALSE(empty_prog.CanBitState());
+  EXPECT_FALSE(empty_prog.SearchBitState(text, text, Prog::kAnchored,
+                                         Prog::kFirstMatch, &m, 1));
+  EXPECT_FALSE(empty_prog.SearchBitState(text, text, Prog::kUnanchored,
+                                         Prog::kFullMatch, &m, 1));
+
+  // Programs with size() > 512 do not populate list_heads_.
+  std::string long_pat(600, 'a');
+  std::unique_ptr<Prog> big_prog = CompileTestProg(long_pat);
+  ASSERT_TRUE(big_prog != nullptr);
+  ASSERT_FALSE(big_prog->CanBitState());
+  EXPECT_FALSE(big_prog->SearchBitState(long_pat, long_pat, Prog::kAnchored,
+                                        Prog::kFirstMatch, &m, 1));
+
+  // Invalid nmatch / null match pointer checks across match kinds.
+  std::unique_ptr<Prog> prog = CompileTestProg("a");
+  ASSERT_TRUE(prog != nullptr);
+  ASSERT_TRUE(prog->CanBitState());
+  EXPECT_FALSE(prog->SearchBitState(text, text, Prog::kAnchored,
+                                    Prog::kFirstMatch, &m, -1));
+  EXPECT_FALSE(prog->SearchBitState(text, text, Prog::kAnchored,
+                                    Prog::kLongestMatch, &m, -1));
+  EXPECT_FALSE(prog->SearchBitState(text, text, Prog::kAnchored,
+                                    Prog::kFullMatch, &m, -1));
+  EXPECT_FALSE(prog->SearchBitState(
+      text, text, Prog::kAnchored, Prog::kFirstMatch, &m,
+      (std::numeric_limits<int>::max() / 2) + 2));
+  EXPECT_FALSE(prog->SearchBitState(text, text, Prog::kAnchored,
+                                    Prog::kFirstMatch, NULL, 1));
+  EXPECT_FALSE(prog->SearchBitState(text, text, Prog::kAnchored,
+                                    Prog::kFullMatch, NULL, 1));
+
+  // Valid zero-submatch calls with NULL match buffer must still work.
+  EXPECT_TRUE(prog->SearchBitState(text, text, Prog::kAnchored,
+                                   Prog::kFirstMatch, NULL, 0));
+  EXPECT_TRUE(prog->SearchBitState(text, text, Prog::kAnchored,
+                                   Prog::kFullMatch, NULL, 0));
+  EXPECT_FALSE(prog->SearchBitState("b", "b", Prog::kAnchored,
+                                    Prog::kFirstMatch, NULL, 0));
+
+#ifdef NDEBUG
+  // Release-mode guard when context does not contain text.
+  std::unique_ptr<Prog> wb_prog = CompileTestProg("\\ba");
+  ASSERT_TRUE(wb_prog != nullptr);
+  std::unique_ptr<char[]> ctx_buf(new char[1]);
+  ctx_buf[0] = 'x';
+  std::unique_ptr<char[]> txt_buf(new char[1]);
+  txt_buf[0] = 'a';
+  absl::string_view ctx(ctx_buf.get(), 1);
+  absl::string_view txt(txt_buf.get(), 1);
+  EXPECT_FALSE(wb_prog->SearchBitState(txt, ctx, Prog::kUnanchored,
+                                       Prog::kFirstMatch, &m, 1));
+#endif
+}
+
+TEST(BitStateHardening, VisitedBitmapNoIntOverflow) {
+  if (sizeof(size_t) < 8)
+    return;
+  std::string pat(490, 'a');
+  std::unique_ptr<Prog> prog = CompileTestProg(pat);
+  ASSERT_TRUE(prog != nullptr);
+  ASSERT_TRUE(prog->CanBitState());
+  const size_t lc = static_cast<size_t>(prog->list_count());
+  ASSERT_GT(lc, size_t{0});
+
+  // Choose text_len so list_count * (text_len + 1) > INT_MAX.
+  const size_t text_len =
+      static_cast<size_t>(std::numeric_limits<int>::max()) / lc + 2;
+  ASSERT_GT(lc * (text_len + 1),
+            static_cast<size_t>(std::numeric_limits<int>::max()));
+
+  std::string matching_text(text_len, 'a');
+  absl::string_view m;
+  EXPECT_TRUE(prog->SearchBitState(matching_text, matching_text,
+                                   Prog::kAnchored, Prog::kFirstMatch, &m, 1));
+  EXPECT_EQ(m.data(), matching_text.data());
+  EXPECT_EQ(m.size(), pat.size());
+
+  std::string nonmatching_text(text_len, 'b');
+  EXPECT_FALSE(prog->SearchBitState(nonmatching_text, nonmatching_text,
+                                    Prog::kAnchored, Prog::kFirstMatch,
+                                    &m, 1));
+}
+
+TEST(BitStateHardening, NullEmptyViewsCapturesAndRLE) {
+  std::unique_ptr<Prog> alt_prog = CompileTestProg("(a*)|(b*)");
+  ASSERT_TRUE(alt_prog != nullptr);
+  ASSERT_TRUE(alt_prog->CanBitState());
+
+  // Default-constructed null empty string_view across modes.
+  absl::string_view null_sv;
+  absl::string_view caps[3];
+  for (Prog::Anchor anchor : {Prog::kAnchored, Prog::kUnanchored}) {
+    for (Prog::MatchKind kind :
+         {Prog::kFirstMatch, Prog::kLongestMatch, Prog::kFullMatch}) {
+      EXPECT_TRUE(alt_prog->SearchBitState(null_sv, null_sv, anchor, kind,
+                                           caps, 3));
+      EXPECT_EQ(caps[0].data(), nullptr);
+      EXPECT_EQ(caps[0].size(), size_t{0});
+    }
+  }
+
+  // Non-null empty string_view preserves first-alternative capture semantics.
+  absl::string_view empty_sv("", 0);
+  EXPECT_TRUE(alt_prog->SearchBitState(empty_sv, empty_sv, Prog::kAnchored,
+                                       Prog::kFirstMatch, caps, 3));
+  EXPECT_EQ(caps[0].data(), empty_sv.data());
+  EXPECT_EQ(caps[1].data(), empty_sv.data());
+  EXPECT_EQ(caps[2].data(), nullptr);
+
+  // Exercise BitState::Push RLE coalescing and stack growth near text end.
+  std::unique_ptr<Prog> rle_prog = CompileTestProg("(a*)*b");
+  ASSERT_TRUE(rle_prog != nullptr);
+  ASSERT_TRUE(rle_prog->CanBitState());
+  std::string a_run(200, 'a');
+  EXPECT_FALSE(rle_prog->SearchBitState(a_run, a_run, Prog::kUnanchored,
+                                        Prog::kFirstMatch, caps, 2));
+  a_run.push_back('b');
+  EXPECT_TRUE(rle_prog->SearchBitState(a_run, a_run, Prog::kUnanchored,
+                                       Prog::kFirstMatch, caps, 2));
+  EXPECT_EQ(caps[0], a_run);
+}
+
+TEST(NFAHardening, EmptyProgInvalidArgsNullEmptyAndFanout) {
+  absl::string_view text = "a";
+  absl::string_view m;
+
+  // Placement-construct empty Prog in non-zeroed memory to verify SearchNFA
+  // returns early without reading uninitialized inst_count_.
+  void* mem = malloc(sizeof(Prog));
+  ASSERT_TRUE(mem != NULL);
+  memset(mem, 0xAA, sizeof(Prog));
+  Prog* empty_prog = new (mem) Prog();
+  EXPECT_FALSE(empty_prog->SearchNFA(text, text, Prog::kAnchored,
+                                     Prog::kFirstMatch, &m, 1));
+  SparseArray<int> empty_fanout(0);
+  empty_prog->Fanout(&empty_fanout);
+  EXPECT_EQ(empty_fanout.size(), 0);
+  empty_prog->~Prog();
+  free(mem);
+
+  std::unique_ptr<Prog> prog = CompileTestProg("a");
+  ASSERT_TRUE(prog != nullptr);
+  EXPECT_FALSE(prog->SearchNFA(
+      text, text, Prog::kAnchored, Prog::kFirstMatch, &m,
+      (std::numeric_limits<int>::max() / 2) + 2));
+  EXPECT_FALSE(prog->SearchNFA(text, text, Prog::kAnchored,
+                               Prog::kFirstMatch, NULL, 1));
+  EXPECT_FALSE(prog->SearchNFA(text, text, Prog::kAnchored,
+                               Prog::kFullMatch, NULL, 1));
+  EXPECT_TRUE(prog->SearchNFA(text, text, Prog::kAnchored,
+                              Prog::kFirstMatch, NULL, 0));
+  EXPECT_TRUE(prog->SearchNFA(text, text, Prog::kAnchored,
+                              Prog::kFullMatch, NULL, 0));
+
+  // Null empty and non-null empty string_view capture handling.
+  std::unique_ptr<Prog> alt_prog = CompileTestProg("(a*)|(b*)");
+  ASSERT_TRUE(alt_prog != nullptr);
+  absl::string_view null_sv;
+  absl::string_view caps[3];
+  for (Prog::Anchor anchor : {Prog::kAnchored, Prog::kUnanchored}) {
+    for (Prog::MatchKind kind :
+         {Prog::kFirstMatch, Prog::kLongestMatch, Prog::kFullMatch}) {
+      EXPECT_TRUE(alt_prog->SearchNFA(null_sv, null_sv, anchor, kind,
+                                      caps, 3));
+      EXPECT_EQ(caps[0].data(), nullptr);
+      EXPECT_EQ(caps[0].size(), size_t{0});
+    }
+  }
+  absl::string_view empty_sv("", 0);
+  EXPECT_TRUE(alt_prog->SearchNFA(empty_sv, empty_sv, Prog::kAnchored,
+                                  Prog::kFirstMatch, caps, 3));
+  EXPECT_EQ(caps[0].data(), empty_sv.data());
+  EXPECT_EQ(caps[1].data(), empty_sv.data());
+  EXPECT_EQ(caps[2].data(), nullptr);
+
+  // Prog::Fanout null pointer and valid prog checks.
+  prog->Fanout(NULL);
+  SparseArray<int> fanout(prog->size());
+  prog->Fanout(&fanout);
+  EXPECT_GT(fanout.size(), 0);
+
+#ifdef NDEBUG
+  EXPECT_FALSE(prog->SearchNFA(text, text, Prog::kAnchored,
+                               Prog::kFirstMatch, &m, -1));
+  std::unique_ptr<Prog> abc_prog = CompileTestProg("abcdef");
+  ASSERT_TRUE(abc_prog != nullptr);
+  SparseArray<int> small_fanout(1);
+  abc_prog->Fanout(&small_fanout);
+  EXPECT_EQ(small_fanout.size(), 0);
+#endif
 }
 
 }  // namespace re2

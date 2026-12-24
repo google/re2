@@ -24,11 +24,15 @@
 // Like Thompson's original machine and like the DFA implementation, this
 // implementation notices a match only once it is one byte past it.
 
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
-#include <string.h>
 
 #include <algorithm>
 #include <deque>
+#include <functional>
+#include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -36,6 +40,7 @@
 #include "absl/log/absl_log.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "re2/pod_array.h"
 #include "re2/prog.h"
 #include "re2/regexp.h"
@@ -45,6 +50,33 @@
 namespace re2 {
 
 static const bool ExtraDebug = false;
+static constexpr size_t kNoCapture = std::numeric_limits<size_t>::max();
+
+static inline const char* OffsetPtr(absl::string_view sv, size_t pos) {
+  sv.remove_prefix(pos);
+  return sv.data();
+}
+
+static inline absl::string_view Slice(absl::string_view sv,
+                                      size_t start, size_t len) {
+  sv.remove_prefix(start);
+  return absl::string_view(sv.data(), len);
+}
+
+// Returns true iff text lies within context, using std::less/std::greater so
+// unrelated pointers do not invoke undefined behavior.
+static bool ContainsText(absl::string_view context, absl::string_view text) {
+  if (text.data() == NULL)
+    return text.size() == 0 && context.data() == NULL && context.size() == 0;
+  if (context.data() == NULL)
+    return false;
+  const char* cbegin = context.data();
+  const char* cend = OffsetPtr(context, context.size());
+  const char* tbegin = text.data();
+  const char* tend = OffsetPtr(text, text.size());
+  return !std::less<const char*>()(tbegin, cbegin) &&
+         !std::greater<const char*>()(tend, cend);
+}
 
 class NFA {
  public:
@@ -71,7 +103,7 @@ class NFA {
       int ref;
       Thread* next;  // when on free list
     };
-    const char** capture;
+    std::unique_ptr<size_t[]> capture;
   };
 
   // State for explicit stack in AddToThreadq.
@@ -91,41 +123,43 @@ class NFA {
 
   // Follows all empty arrows from id0 and enqueues all the states reached.
   // Enqueues only the ByteRange instructions that match byte c.
-  // context is used (with p) for evaluating empty-width specials.
-  // p is the current input position, and t0 is the current thread.
-  void AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
-                    const char* p, Thread* t0);
+  // context_ and text_ are used (with pos) for evaluating empty-width specials.
+  // pos is the current offset in text_, and t0 is the current thread.
+  void AddToThreadq(Threadq* q, int id0, int c, size_t pos, Thread* t0);
 
   // Run runq on byte c, appending new states to nextq.
   // Updates matched_ and match_ as new, better matches are found.
-  // context is used (with p) for evaluating empty-width specials.
-  // p is the position of byte c in the input string for AddToThreadq;
-  // p-1 will be used when processing Match instructions.
+  // context_ and text_ are used (with pos) for evaluating empty-width specials.
+  // pos is the offset of byte c in text_ for AddToThreadq;
+  // pos-1 will be used when processing Match instructions.
   // Frees all the threads on runq.
   // If there is a shortcut to the end, returns that shortcut.
-  int Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
-           const char* p);
+  int Step(Threadq* runq, Threadq* nextq, int c, size_t pos);
 
   // Returns text version of capture information, for debugging.
-  std::string FormatCapture(const char** capture);
+  std::string FormatCapture(const std::unique_ptr<size_t[]>& capture);
 
-  void CopyCapture(const char** dst, const char** src) {
-    memmove(dst, src, ncapture_*sizeof src[0]);
+  void CopyCapture(std::unique_ptr<size_t[]>* dst,
+                   const std::unique_ptr<size_t[]>& src) {
+    absl::Span<const size_t> s(src.get(), static_cast<size_t>(ncapture_));
+    absl::Span<size_t> d(dst->get(), static_cast<size_t>(ncapture_));
+    std::copy(s.begin(), s.end(), d.begin());
   }
 
-  Prog* prog_;                // underlying program
-  int start_;                 // start instruction in program
-  int ncapture_;              // number of submatches to track
-  bool longest_;              // whether searching for longest match
-  bool endmatch_;             // whether match must end at text.end()
-  const char* btext_;         // beginning of text (for FormatSubmatch)
-  const char* etext_;         // end of text (for endmatch_)
-  Threadq q0_, q1_;           // pre-allocated for Search.
-  PODArray<AddState> stack_;  // pre-allocated for AddToThreadq
-  std::deque<Thread> arena_;  // thread arena
-  Thread* freelist_;          // thread freelist
-  const char** match_;        // best match so far
-  bool matched_;              // any match so far?
+  Prog* prog_;                        // underlying program
+  int start_;                         // start instruction in program
+  int ncapture_;                      // number of submatches to track
+  bool longest_;                      // whether searching for longest match
+  bool endmatch_;                     // whether match must end at text.end()
+  absl::string_view text_;            // text being searched
+  absl::string_view context_;         // greater context of text searched
+  size_t context_offset_;             // offset of text in context
+  Threadq q0_, q1_;                   // pre-allocated for Search.
+  PODArray<AddState> stack_;          // pre-allocated for AddToThreadq
+  std::deque<Thread> arena_;          // thread arena
+  Thread* freelist_;                  // thread freelist
+  std::unique_ptr<size_t[]> match_;   // best match so far (offsets/kNoCapture)
+  bool matched_;                      // any match so far?
 
   NFA(const NFA&) = delete;
   NFA& operator=(const NFA&) = delete;
@@ -137,25 +171,28 @@ NFA::NFA(Prog* prog) {
   ncapture_ = 0;
   longest_ = false;
   endmatch_ = false;
-  btext_ = NULL;
-  etext_ = NULL;
+  context_offset_ = 0;
+  freelist_ = NULL;
+  matched_ = false;
+  if (prog_->size() <= 0) {
+    start_ = 0;
+    return;
+  }
   q0_.resize(prog_->size());
   q1_.resize(prog_->size());
   // See NFA::AddToThreadq() for why this is so.
-  int nstack = 2*prog_->inst_count(kInstCapture) +
-               prog_->inst_count(kInstEmptyWidth) +
-               prog_->inst_count(kInstNop) + 1;  // + 1 for start inst
-  stack_ = PODArray<AddState>(nstack);
-  freelist_ = NULL;
-  match_ = NULL;
-  matched_ = false;
+  int64_t nstack64 =
+      2 * static_cast<int64_t>(prog_->inst_count(kInstCapture)) +
+      static_cast<int64_t>(prog_->inst_count(kInstEmptyWidth)) +
+      static_cast<int64_t>(prog_->inst_count(kInstNop)) + 1;  // + 1 for start
+  if (nstack64 <= 0 || nstack64 > std::numeric_limits<int>::max()) {
+    start_ = 0;
+    return;
+  }
+  stack_ = PODArray<AddState>(static_cast<int>(nstack64));
 }
 
-NFA::~NFA() {
-  delete[] match_;
-  for (const Thread& t : arena_)
-    delete[] t.capture;
-}
+NFA::~NFA() = default;
 
 NFA::Thread* NFA::AllocThread() {
   Thread* t = freelist_;
@@ -169,7 +206,7 @@ NFA::Thread* NFA::AllocThread() {
   arena_.emplace_back();
   t = &arena_.back();
   t->ref = 1;
-  t->capture = new const char*[ncapture_];
+  t->capture.reset(new size_t[static_cast<size_t>(ncapture_)]);
   return t;
 }
 
@@ -191,10 +228,9 @@ void NFA::Decref(Thread* t) {
 
 // Follows all empty arrows from id0 and enqueues all the states reached.
 // Enqueues only the ByteRange instructions that match byte c.
-// context is used (with p) for evaluating empty-width specials.
-// p is the current input position, and t0 is the current thread.
-void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
-                       const char* p, Thread* t0) {
+// context_ and text_ are used (with pos) for evaluating empty-width specials.
+// pos is the current offset in text_, and t0 is the current thread.
+void NFA::AddToThreadq(Threadq* q, int id0, int c, size_t pos, Thread* t0) {
   if (id0 == 0)
     return;
 
@@ -205,12 +241,12 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
   //   one entry per Nop.
   // This reflects the maximum number of stack pushes that each can
   // perform. (Each instruction can be processed at most once.)
-  AddState* stk = stack_.data();
-  int nstk = 0;
+  absl::Span<AddState> stk(stack_.data(), static_cast<size_t>(stack_.size()));
+  size_t nstk = 0;
 
   stk[nstk++] = {id0, NULL};
   while (nstk > 0) {
-    ABSL_DCHECK_LE(nstk, stack_.size());
+    ABSL_DCHECK_LE(nstk, stk.size());
     AddState a = stk[--nstk];
 
   Loop:
@@ -252,12 +288,12 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
       *tp = t;
 
       ABSL_DCHECK(!ip->last());
-      a = {id+1, NULL};
+      a = {id + 1, NULL};
       goto Loop;
 
     case kInstNop:
       if (!ip->last())
-        stk[nstk++] = {id+1, NULL};
+        stk[nstk++] = {id + 1, NULL};
 
       // Continue on.
       a = {ip->out(), NULL};
@@ -265,17 +301,17 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
 
     case kInstCapture:
       if (!ip->last())
-        stk[nstk++] = {id+1, NULL};
+        stk[nstk++] = {id + 1, NULL};
 
-      if ((j=ip->cap()) < ncapture_) {
+      if ((j = ip->cap()) >= 0 && j < ncapture_) {
         // Push a dummy whose only job is to restore t0
         // once we finish exploring this possibility.
         stk[nstk++] = {0, t0};
 
         // Record capture.
         t = AllocThread();
-        CopyCapture(t->capture, t0->capture);
-        t->capture[j] = p;
+        CopyCapture(&t->capture, t0->capture);
+        t->capture[static_cast<size_t>(j)] = pos;
         t0 = t;
       }
       a = {ip->out(), NULL};
@@ -293,7 +329,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
 
       if (ip->hint() == 0)
         break;
-      a = {id+ip->hint(), NULL};
+      a = {id + ip->hint(), NULL};
       goto Loop;
 
     case kInstMatch:
@@ -306,15 +342,16 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
     Next:
       if (ip->last())
         break;
-      a = {id+1, NULL};
+      a = {id + 1, NULL};
       goto Loop;
 
     case kInstEmptyWidth:
       if (!ip->last())
-        stk[nstk++] = {id+1, NULL};
+        stk[nstk++] = {id + 1, NULL};
 
       // Continue on if we have all the right flag bits.
-      if (ip->empty() & ~Prog::EmptyFlags(context, p))
+      if (static_cast<uint32_t>(ip->empty()) &
+          ~Prog::EmptyFlags(context_, OffsetPtr(text_, pos)))
         break;
       a = {ip->out(), NULL};
       goto Loop;
@@ -324,17 +361,18 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
 
 // Run runq on byte c, appending new states to nextq.
 // Updates matched_ and match_ as new, better matches are found.
-// context is used (with p) for evaluating empty-width specials.
-// p is the position of byte c in the input string for AddToThreadq;
-// p-1 will be used when processing Match instructions.
+// context_ and text_ are used (with pos) for evaluating empty-width specials.
+// pos is the offset of byte c in text_ for AddToThreadq;
+// pos-1 will be used when processing Match instructions.
 // Frees all the threads on runq.
 // If there is a shortcut to the end, returns that shortcut.
-int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
-              const char* p) {
+int NFA::Step(Threadq* runq, Threadq* nextq, int c, size_t pos) {
   nextq->clear();
 
-  for (Threadq::iterator i = runq->begin(); i != runq->end(); ++i) {
-    Thread* t = i->value();
+  absl::Span<Threadq::IndexValue> run_entries(
+      runq->begin(), static_cast<size_t>(runq->size()));
+  for (size_t idx = 0; idx < run_entries.size(); ++idx) {
+    Thread* t = run_entries[idx].value();
     if (t == NULL)
       continue;
 
@@ -346,7 +384,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
       }
     }
 
-    int id = i->index();
+    int id = run_entries[idx].index();
     Prog::Inst* ip = prog_->inst(id);
 
     switch (ip->opcode()) {
@@ -356,21 +394,21 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
         break;
 
       case kInstByteRange:
-        AddToThreadq(nextq, ip->out(), c, context, p, t);
+        AddToThreadq(nextq, ip->out(), c, pos, t);
         break;
 
       case kInstAltMatch:
-        if (i != runq->begin())
+        if (idx != 0)
           break;
         // The match is ours if we want it.
         if (ip->greedy(prog_) || longest_) {
-          CopyCapture(match_, t->capture);
+          CopyCapture(&match_, t->capture);
           matched_ = true;
 
           Decref(t);
-          for (++i; i != runq->end(); ++i) {
-            if (i->value() != NULL)
-              Decref(i->value());
+          for (size_t k = idx + 1; k < run_entries.size(); ++k) {
+            if (run_entries[k].value() != NULL)
+              Decref(run_entries[k].value());
           }
           runq->clear();
           if (ip->greedy(prog_))
@@ -380,17 +418,9 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
         break;
 
       case kInstMatch: {
-        // Avoid invoking undefined behavior (arithmetic on a null pointer)
-        // by storing p instead of p-1. (What would the latter even mean?!)
-        // This complements the special case in NFA::Search().
-        if (p == NULL) {
-          CopyCapture(match_, t->capture);
-          match_[1] = p;
-          matched_ = true;
-          break;
-        }
-
-        if (endmatch_ && p-1 != etext_)
+        ABSL_DCHECK_GT(pos, size_t{0});
+        size_t end_pos = pos - 1;
+        if (endmatch_ && end_pos != text_.size())
           break;
 
         if (longest_) {
@@ -398,25 +428,25 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
           // it is either farther to the left or at the same
           // point but longer than an existing match.
           if (!matched_ || t->capture[0] < match_[0] ||
-              (t->capture[0] == match_[0] && p-1 > match_[1])) {
-            CopyCapture(match_, t->capture);
-            match_[1] = p-1;
+              (t->capture[0] == match_[0] && end_pos > match_[1])) {
+            CopyCapture(&match_, t->capture);
+            match_[1] = end_pos;
             matched_ = true;
           }
         } else {
           // Leftmost-biased mode: this match is by definition
           // better than what we've already found (see next line).
-          CopyCapture(match_, t->capture);
-          match_[1] = p-1;
+          CopyCapture(&match_, t->capture);
+          match_[1] = end_pos;
           matched_ = true;
 
           // Cut off the threads that can only find matches
           // worse than the one we just found: don't run the
           // rest of the current Threadq.
           Decref(t);
-          for (++i; i != runq->end(); ++i) {
-            if (i->value() != NULL)
-              Decref(i->value());
+          for (size_t k = idx + 1; k < run_entries.size(); ++k) {
+            if (run_entries[k].value() != NULL)
+              Decref(run_entries[k].value());
           }
           runq->clear();
           return 0;
@@ -430,18 +460,17 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
   return 0;
 }
 
-std::string NFA::FormatCapture(const char** capture) {
+std::string NFA::FormatCapture(const std::unique_ptr<size_t[]>& capture) {
   std::string s;
-  for (int i = 0; i < ncapture_; i+=2) {
-    if (capture[i] == NULL)
+  for (size_t i = 0; i < static_cast<size_t>(ncapture_); i += 2) {
+    if (capture[i] == kNoCapture)
       s += "(?,?)";
-    else if (capture[i+1] == NULL)
-      s += absl::StrFormat("(%d,?)",
-                           capture[i] - btext_);
+    else if (capture[i + 1] == kNoCapture)
+      s += absl::StrFormat("(%zu,?)", capture[i] + context_offset_);
     else
-      s += absl::StrFormat("(%d,%d)",
-                           capture[i] - btext_,
-                           capture[i+1] - btext_);
+      s += absl::StrFormat("(%zu,%zu)",
+                           capture[i] + context_offset_,
+                           capture[i + 1] + context_offset_);
   }
   return s;
 }
@@ -449,21 +478,27 @@ std::string NFA::FormatCapture(const char** capture) {
 bool NFA::Search(absl::string_view text, absl::string_view context,
                  bool anchored, bool longest, absl::string_view* submatch,
                  int nsubmatch) {
-  if (start_ == 0)
+  if (start_ <= 0 || start_ >= prog_->size())
     return false;
 
-  if (context.data() == NULL)
+  if (context.data() == NULL) {
+    if (context.size() != 0) {
+      ABSL_LOG(DFATAL) << "null context with non-zero size";
+      return false;
+    }
     context = text;
+  }
 
   // Sanity check: make sure that text lies within context.
-  if (BeginPtr(text) < BeginPtr(context) || EndPtr(text) > EndPtr(context)) {
+  if (!ContainsText(context, text)) {
     ABSL_LOG(DFATAL) << "context does not contain text";
     return false;
   }
 
-  if (prog_->anchor_start() && BeginPtr(context) != BeginPtr(text))
+  if (prog_->anchor_start() && context.data() != text.data())
     return false;
-  if (prog_->anchor_end() && EndPtr(context) != EndPtr(text))
+  if (prog_->anchor_end() &&
+      OffsetPtr(context, context.size()) != OffsetPtr(text, text.size()))
     return false;
   anchored |= prog_->anchor_start();
   if (prog_->anchor_end()) {
@@ -475,10 +510,21 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
     ABSL_LOG(DFATAL) << "Bad args: nsubmatch=" << nsubmatch;
     return false;
   }
+  if (nsubmatch > std::numeric_limits<int>::max() / 2 ||
+      (nsubmatch > 0 && submatch == NULL)) {
+    return false;
+  }
+  if (text.size() == std::numeric_limits<size_t>::max())
+    return false;
+
+  absl::Span<absl::string_view> submatch_span(
+      submatch, static_cast<size_t>(nsubmatch));
 
   // Save search parameters.
-  ncapture_ = 2*nsubmatch;
+  ncapture_ = 2 * nsubmatch;
   longest_ = longest;
+  text_ = text;
+  context_ = context;
 
   if (nsubmatch == 0) {
     // We need to maintain match[0], both to distinguish the
@@ -487,14 +533,16 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
     ncapture_ = 2;
   }
 
-  match_ = new const char*[ncapture_];
-  memset(match_, 0, ncapture_*sizeof match_[0]);
+  match_.reset(new size_t[static_cast<size_t>(ncapture_)]);
+  absl::Span<size_t> match_span(match_.get(), static_cast<size_t>(ncapture_));
+  std::fill(match_span.begin(), match_span.end(), kNoCapture);
   matched_ = false;
 
   // For debugging prints.
-  btext_ = context.data();
-  // For convenience.
-  etext_ = text.data() + text.size();
+  context_offset_ = text.data() == NULL
+                        ? 0
+                        : static_cast<size_t>(text.data() - context.data());
+  const size_t text_size = text.size();
 
   if (ExtraDebug)
     absl::FPrintF(stderr, "NFA::Search %s (context: %s) anchored=%d longest=%d\n",
@@ -507,36 +555,42 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
   nextq->clear();
 
   // Loop over the text, stepping the machine.
-  for (const char* p = text.data();; p++) {
+  for (size_t pos = 0;; pos++) {
     if (ExtraDebug) {
       int c = 0;
-      if (p == btext_)
+      if (pos == 0 && context_offset_ == 0)
         c = '^';
-      else if (p > etext_)
+      else if (pos > text_size)
         c = '$';
-      else if (p < etext_)
-        c = p[0] & 0xFF;
+      else if (pos < text_size)
+        c = static_cast<unsigned char>(text[pos]);
 
       absl::FPrintF(stderr, "%c:", c);
-      for (Threadq::iterator i = runq->begin(); i != runq->end(); ++i) {
-        Thread* t = i->value();
+      absl::Span<Threadq::IndexValue> entries(
+          runq->begin(), static_cast<size_t>(runq->size()));
+      for (size_t i = 0; i < entries.size(); ++i) {
+        Thread* t = entries[i].value();
         if (t == NULL)
           continue;
-        absl::FPrintF(stderr, " %d%s", i->index(), FormatCapture(t->capture));
+        absl::FPrintF(stderr, " %d%s", entries[i].index(),
+                      FormatCapture(t->capture));
       }
       absl::FPrintF(stderr, "\n");
     }
 
     // This is a no-op the first time around the loop because runq is empty.
-    int id = Step(runq, nextq, p < etext_ ? p[0] & 0xFF : -1, context, p);
+    int c = pos < text_size ? static_cast<unsigned char>(text[pos]) : -1;
+    int id = Step(runq, nextq, c, pos);
     ABSL_DCHECK_EQ(runq->size(), 0);
     using std::swap;
     swap(nextq, runq);
     nextq->clear();
     if (id != 0) {
       // We're done: full match ahead.
-      p = etext_;
+      pos = text_size;
       for (;;) {
+        if (id <= 0 || id >= prog_->size())
+          break;
         Prog::Inst* ip = prog_->inst(id);
         switch (ip->opcode()) {
           default:
@@ -545,8 +599,8 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
             break;
 
           case kInstCapture:
-            if (ip->cap() < ncapture_)
-              match_[ip->cap()] = p;
+            if (ip->cap() >= 0 && ip->cap() < ncapture_)
+              match_[static_cast<size_t>(ip->cap())] = pos;
             id = ip->out();
             continue;
 
@@ -555,7 +609,7 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
             continue;
 
           case kInstMatch:
-            match_[1] = p;
+            match_[1] = pos;
             matched_ = true;
             break;
         }
@@ -564,29 +618,34 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
       break;
     }
 
-    if (p > etext_)
+    if (pos > text_size)
       break;
 
     // Start a new thread if there have not been any matches.
     // (No point in starting a new thread if there have been
     // matches, since it would be to the right of the match
     // we already found.)
-    if (!matched_ && (!anchored || p == text.data())) {
+    if (!matched_ && (!anchored || pos == 0)) {
       // Try to use prefix accel (e.g. memchr) to skip ahead.
       // The search must be unanchored and there must be zero
       // possible matches already.
       if (!anchored && runq->size() == 0 &&
-          p < etext_ && prog_->can_prefix_accel()) {
-        p = reinterpret_cast<const char*>(prog_->PrefixAccel(p, etext_ - p));
-        if (p == NULL)
-          p = etext_;
+          pos < text_size && prog_->can_prefix_accel()) {
+        absl::string_view rem = Slice(text, pos, text_size - pos);
+        const void* next = prog_->PrefixAccel(rem.data(), rem.size());
+        if (next == NULL) {
+          pos = text_size;
+        } else {
+          pos = static_cast<size_t>(
+              static_cast<const char*>(next) - text.data());
+        }
       }
 
       Thread* t = AllocThread();
-      CopyCapture(t->capture, match_);
-      t->capture[0] = p;
-      AddToThreadq(runq, start_, p < etext_ ? p[0] & 0xFF : -1, context, p,
-                   t);
+      CopyCapture(&t->capture, match_);
+      t->capture[0] = pos;
+      int next_c = pos < text_size ? static_cast<unsigned char>(text[pos]) : -1;
+      AddToThreadq(runq, start_, next_c, pos, t);
       Decref(t);
     }
 
@@ -596,34 +655,30 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
         absl::FPrintF(stderr, "dead\n");
       break;
     }
-
-    // Avoid invoking undefined behavior (arithmetic on a null pointer)
-    // by simply not continuing the loop.
-    // This complements the special case in NFA::Step().
-    if (p == NULL) {
-      (void) Step(runq, nextq, -1, context, p);
-      ABSL_DCHECK_EQ(runq->size(), 0);
-      using std::swap;
-      swap(nextq, runq);
-      nextq->clear();
-      break;
-    }
   }
 
-  for (Threadq::iterator i = runq->begin(); i != runq->end(); ++i) {
-    if (i->value() != NULL)
-      Decref(i->value());
+  absl::Span<Threadq::IndexValue> remaining(
+      runq->begin(), static_cast<size_t>(runq->size()));
+  for (size_t i = 0; i < remaining.size(); ++i) {
+    if (remaining[i].value() != NULL)
+      Decref(remaining[i].value());
   }
 
   if (matched_) {
-    for (int i = 0; i < nsubmatch; i++)
-      submatch[i] = absl::string_view(
-          match_[2 * i],
-          static_cast<size_t>(match_[2 * i + 1] - match_[2 * i]));
+    for (size_t i = 0; i < submatch_span.size(); i++) {
+      size_t start = match_[2 * i];
+      size_t finish = match_[2 * i + 1];
+      if (start == kNoCapture || finish == kNoCapture ||
+          finish < start || finish > text_size) {
+        submatch_span[i] = absl::string_view();
+      } else {
+        submatch_span[i] = Slice(text, start, finish - start);
+      }
+    }
     if (ExtraDebug)
-      absl::FPrintF(stderr, "match (%d,%d)\n",
-                    match_[0] - btext_,
-                    match_[1] - btext_);
+      absl::FPrintF(stderr, "match (%zu,%zu)\n",
+                    match_[0] + context_offset_,
+                    match_[1] + context_offset_);
     return true;
   }
   return false;
@@ -635,6 +690,12 @@ bool Prog::SearchNFA(absl::string_view text, absl::string_view context,
   if (ExtraDebug)
     Dump();
 
+  if (start() <= 0 || start() >= size())
+    return false;
+  if (nmatch > std::numeric_limits<int>::max() / 2 ||
+      (nmatch > 0 && match == NULL))
+    return false;
+
   NFA nfa(this);
   absl::string_view sp;
   if (kind == kFullMatch) {
@@ -644,9 +705,10 @@ bool Prog::SearchNFA(absl::string_view text, absl::string_view context,
       nmatch = 1;
     }
   }
-  if (!nfa.Search(text, context, anchor == kAnchored, kind != kFirstMatch, match, nmatch))
+  if (!nfa.Search(text, context, anchor == kAnchored, kind != kFirstMatch,
+                  match, nmatch))
     return false;
-  if (kind == kFullMatch && EndPtr(match[0]) != EndPtr(text))
+  if (kind == kFullMatch && match->size() != text.size())
     return false;
   return true;
 }
@@ -658,16 +720,27 @@ bool Prog::SearchNFA(absl::string_view text, absl::string_view context,
 // fanout holds the results and is also the work queue for the outer iteration.
 // reachable holds the reached nodes for the inner iteration.
 void Prog::Fanout(SparseArray<int>* fanout) {
-  ABSL_DCHECK_EQ(fanout->max_size(), size());
-  SparseSet reachable(size());
+  if (fanout == NULL)
+    return;
   fanout->clear();
+  if (size() <= 0 || start() < 0 || start() >= size())
+    return;
+  ABSL_DCHECK_EQ(fanout->max_size(), size());
+  if (fanout->max_size() < size())
+    return;
+  SparseSet reachable(size());
   fanout->set_new(start(), 0);
-  for (SparseArray<int>::iterator i = fanout->begin(); i != fanout->end(); ++i) {
-    int* count = &i->value();
+  for (size_t i = 0; i < static_cast<size_t>(fanout->size()); ++i) {
+    int root = absl::MakeSpan(
+        fanout->begin(), static_cast<size_t>(fanout->size()))[i].index();
+    int count = 0;
     reachable.clear();
-    reachable.insert(i->index());
-    for (SparseSet::iterator j = reachable.begin(); j != reachable.end(); ++j) {
-      int id = *j;
+    reachable.insert(root);
+    for (size_t j = 0; j < static_cast<size_t>(reachable.size()); ++j) {
+      int id = absl::MakeSpan(
+          reachable.begin(), static_cast<size_t>(reachable.size()))[j];
+      if (id < 0 || id >= size())
+        continue;
       Prog::Inst* ip = inst(id);
       switch (ip->opcode()) {
         default:
@@ -676,38 +749,44 @@ void Prog::Fanout(SparseArray<int>* fanout) {
           break;
 
         case kInstByteRange:
-          if (!ip->last())
-            reachable.insert(id+1);
+          if (!ip->last() && id + 1 < size())
+            reachable.insert(id + 1);
 
-          (*count)++;
-          if (!fanout->has_index(ip->out())) {
+          count++;
+          if (ip->out() >= 0 && ip->out() < size() &&
+              !fanout->has_index(ip->out())) {
             fanout->set_new(ip->out(), 0);
           }
           break;
 
         case kInstAltMatch:
           ABSL_DCHECK(!ip->last());
-          reachable.insert(id+1);
+          if (!ip->last() && id + 1 < size())
+            reachable.insert(id + 1);
           break;
 
         case kInstCapture:
         case kInstEmptyWidth:
         case kInstNop:
-          if (!ip->last())
-            reachable.insert(id+1);
+          if (!ip->last() && id + 1 < size())
+            reachable.insert(id + 1);
 
-          reachable.insert(ip->out());
+          if (ip->out() >= 0 && ip->out() < size())
+            reachable.insert(ip->out());
           break;
 
         case kInstMatch:
-          if (!ip->last())
-            reachable.insert(id+1);
+          if (!ip->last() && id + 1 < size())
+            reachable.insert(id + 1);
           break;
 
         case kInstFail:
           break;
       }
     }
+    absl::MakeSpan(
+        fanout->begin(), static_cast<size_t>(fanout->size()))[i].value() =
+        count;
   }
 }
 
