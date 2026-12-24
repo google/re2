@@ -24,17 +24,23 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <string.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <deque>
+#include <functional>
+#include <limits>
 #include <memory>
+#include <new>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "absl/base/attributes.h"
 #include "absl/base/call_once.h"
+#include "absl/base/optimization.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -50,11 +56,6 @@
 #include "re2/re2.h"
 #include "re2/sparse_set.h"
 #include "util/strutil.h"
-
-// Silence "zero-sized array in struct/union" warning for DFA::State::next_.
-#ifdef _MSC_VER
-#pragma warning(disable: 4200)
-#endif
 
 namespace re2 {
 
@@ -95,7 +96,7 @@ class DFA {
   //   memory), it sets *failed and returns false.
   bool Search(absl::string_view text, absl::string_view context, bool anchored,
               bool want_earliest_match, bool run_forward, bool* failed,
-              const char** ep, SparseSet* matches);
+              size_t* ep_offset, SparseSet* matches);
 
   // Builds out all states for the entire DFA.
   // If cb is not empty, it receives one callback per state built.
@@ -114,32 +115,46 @@ class DFA {
   class Workq;
 
   // A single DFA state.  The DFA is represented as a graph of these
-  // States, linked by the next_ pointers.  If in state s and reading
-  // byte c, the next state should be s->next_[c].
+  // States, linked by the trailing next_ array allocated immediately
+  // after State in the same contiguous block.  If in state s and reading
+  // byte c, the next state is StateNext(s, nnext)[c].
   struct State {
     inline bool IsMatch() const { return (flag_ & kFlagMatch) != 0; }
 
+    absl::Span<const int> inst() const {
+      return absl::MakeConstSpan(inst_, static_cast<size_t>(ninst_));
+    }
+
     template <typename H>
     friend H AbslHashValue(H h, const State& a) {
-      const absl::Span<const int> ainst(a.inst_, a.ninst_);
-      return H::combine(std::move(h), a.flag_, ainst);
+      return H::combine(std::move(h), a.flag_, a.inst());
     }
 
     friend bool operator==(const State& a, const State& b) {
-      const absl::Span<const int> ainst(a.inst_, a.ninst_);
-      const absl::Span<const int> binst(b.inst_, b.ninst_);
-      return &a == &b || (a.flag_ == b.flag_ && ainst == binst);
+      return &a == &b || (a.flag_ == b.flag_ && a.inst() == b.inst());
     }
 
-    int* inst_;         // Instruction pointers in the state.
-    int ninst_;         // # of inst_ pointers.
-    uint32_t flag_;     // Empty string bitfield flags in effect on the way
-                        // into this state, along with kFlagMatch if this
-                        // is a matching state.
-
-    std::atomic<State*> next_[];    // Outgoing arrows from State,
-                                    // one per input byte class
+    int* inst_;      // Instruction pointers in the state.
+    int ninst_;      // # of inst_ pointers.
+    uint32_t flag_;  // Empty string bitfield flags in effect on the way
+                     // into this state, along with kFlagMatch if this
+                     // is a matching state.
   };
+
+  static constexpr size_t kStateNextOffset =
+      (sizeof(State) + alignof(std::atomic<State*>) - 1) &
+      ~(alignof(std::atomic<State*>) - 1);
+
+  static inline absl::Span<std::atomic<State*>> StateNext(State* s,
+                                                          size_t nnext) {
+    absl::Span<char> block(
+        reinterpret_cast<char*>(s),
+        kStateNextOffset + nnext * sizeof(std::atomic<State*>));
+    return absl::MakeSpan(
+        std::launder(reinterpret_cast<std::atomic<State*>*>(
+            block.subspan(kStateNextOffset).data())),
+        nnext);
+  }
 
   enum {
     kByteEndText = 256,         // imaginary byte at end of text
@@ -195,9 +210,9 @@ class DFA {
   // L >= mutex_
   State* WorkqToCachedState(Workq* q, Workq* mq, uint32_t flag);
 
-  // Looks up and returns a State matching the inst, ninst, and flag.
+  // Looks up and returns a State matching inst and flag.
   // L >= mutex_
-  State* CachedState(int* inst, int ninst, uint32_t flag);
+  State* CachedState(absl::Span<int> inst, uint32_t flag);
 
   // Clear the cache entirely.
   // Must hold cache_mutex_.w or be in destructor.
@@ -239,6 +254,7 @@ class DFA {
                  RWLocker* cache_lock)
       : text(text),
         context(context),
+        text_offset(0),
         anchored(false),
         can_prefix_accel(false),
         want_earliest_match(false),
@@ -246,19 +262,20 @@ class DFA {
         start(NULL),
         cache_lock(cache_lock),
         failed(false),
-        ep(NULL),
+        ep_offset(0),
         matches(NULL) {}
 
     absl::string_view text;
     absl::string_view context;
+    size_t text_offset;
     bool anchored;
     bool can_prefix_accel;
     bool want_earliest_match;
     bool run_forward;
     State* start;
     RWLocker* cache_lock;
-    bool failed;     // "out" parameter: whether search gave up
-    const char* ep;  // "out" parameter: end pointer for match
+    bool failed;       // "out" parameter: whether search gave up
+    size_t ep_offset;  // "out" parameter: end offset in text for match
     SparseSet* matches;
 
    private:
@@ -289,6 +306,20 @@ class DFA {
             bool run_forward>
   inline bool InlinedSearchLoop(SearchParams* params);
 
+  struct ResetState {
+    bool has_reset = false;
+    size_t pos = 0;
+  };
+
+  // Slow path for InlinedSearchLoop when a transition misses in the state
+  // cache (including optional cache reset and slow-bailout).
+  // Kept out-of-line so the hot byte loop has zero EH pads or stack spills.
+  ABSL_ATTRIBUTE_NOINLINE State* HandleStateMiss(
+      SearchParams* params, State*& s, int c, ResetState* reset,
+      size_t pos, bool run_forward);
+  ABSL_ATTRIBUTE_NOINLINE State* HandleEndStateMiss(
+      SearchParams* params, State*& s, int lastbyte);
+
   // The specialized versions of InlinedSearchLoop.  The three letters
   // at the ends of the name denote the true/false values used as the
   // last three parameters of InlinedSearchLoop.
@@ -314,7 +345,11 @@ class DFA {
   int ByteMap(int c) {
     if (c == kByteEndText)
       return prog_->bytemap_range();
-    return prog_->bytemap()[c];
+    if (c < 0 || c >= 256) {
+      ABSL_DCHECK(false) << "invalid byte in ByteMap: " << c;
+      return prog_->bytemap_range();
+    }
+    return absl::MakeConstSpan(prog_->bytemap(), 256)[static_cast<size_t>(c)];
   }
 
   // Constant after initialization.
@@ -339,15 +374,28 @@ class DFA {
   int64_t mem_budget_;     // Total memory budget for all States.
   int64_t state_budget_;   // Amount of memory remaining for new States.
   StateSet state_cache_;   // All States computed so far.
-  StartInfo start_[kMaxStart];
+  std::array<StartInfo, kMaxStart> start_;
 
   DFA(const DFA&) = delete;
   DFA& operator=(const DFA&) = delete;
 };
 
-// Shorthand for casting to uint8_t*.
-static inline const uint8_t* BytePtr(const void* v) {
-  return reinterpret_cast<const uint8_t*>(v);
+static const char* OffsetPtr(absl::string_view sv, size_t pos) {
+  sv.remove_prefix(pos);
+  return sv.data();
+}
+
+static bool ContainsText(absl::string_view context, absl::string_view text) {
+  if (text.data() == NULL)
+    return text.size() == 0 && context.data() == NULL && context.size() == 0;
+  if (context.data() == NULL)
+    return false;
+  const char* cbegin = context.data();
+  const char* cend = OffsetPtr(context, context.size());
+  const char* tbegin = text.data();
+  const char* tend = OffsetPtr(text, text.size());
+  return !std::less<const char*>()(tbegin, cbegin) &&
+         !std::greater<const char*>()(tend, cend);
 }
 
 // Work queues
@@ -389,11 +437,17 @@ class DFA::Workq : public SparseSet {
     if (last_was_mark_)
       return;
     last_was_mark_ = false;
-    SparseSet::insert_new(nextmark_++);
+    if (nextmark_ < n_ + maxmark_)
+      SparseSet::insert_new(nextmark_++);
   }
 
   int size() {
     return n_ + maxmark_;
+  }
+
+  absl::Span<const int> elems() const {
+    return absl::MakeConstSpan(SparseSet::begin(),
+                               static_cast<size_t>(SparseSet::size()));
   }
 
   void insert(int id) {
@@ -423,27 +477,52 @@ DFA::DFA(Prog* prog, Prog::MatchKind kind, int64_t max_mem)
     init_failed_(false),
     q0_(NULL),
     q1_(NULL),
-    mem_budget_(max_mem) {
-  if (ExtraDebug)
-    absl::FPrintF(stderr, "\nkind %d\n%s\n", kind_, prog_->DumpUnanchored());
-  int nmark = 0;
-  if (kind_ == Prog::kLongestMatch)
-    nmark = prog_->size();
-  // See DFA::AddToQueue() for why this is so.
-  int nstack = prog_->inst_count(kInstCapture) +
-               prog_->inst_count(kInstEmptyWidth) +
-               prog_->inst_count(kInstNop) +
-               nmark + 1;  // + 1 for start inst
-
-  // Account for space needed for DFA, q0, q1, stack.
-  mem_budget_ -= sizeof(DFA);
-  mem_budget_ -= (prog_->size() + nmark) *
-                 (sizeof(int)+sizeof(int)) * 2;  // q0, q1
-  mem_budget_ -= nstack * sizeof(int);  // stack
-  if (mem_budget_ < 0) {
+    mem_budget_(max_mem),
+    state_budget_(0) {
+  if (prog_ == NULL || prog_->size() <= 0 ||
+      prog_->bytemap_range() <= 0 || prog_->bytemap_range() > 256 ||
+      prog_->list_count() < 0 || max_mem <= 0) {
     init_failed_ = true;
     return;
   }
+  if (ExtraDebug)
+    absl::FPrintF(stderr, "\nkind %d\n%s\n", kind_, prog_->DumpUnanchored());
+  const int64_t prog_size = prog_->size();
+  const int64_t cap_count = prog_->inst_count(kInstCapture);
+  const int64_t empty_count = prog_->inst_count(kInstEmptyWidth);
+  const int64_t nop_count = prog_->inst_count(kInstNop);
+  if (cap_count < 0 || empty_count < 0 || nop_count < 0) {
+    init_failed_ = true;
+    return;
+  }
+  const int64_t nmark = (kind_ == Prog::kLongestMatch) ? prog_size : 0;
+  const int64_t q_slots = prog_size + nmark;
+  // See DFA::AddToQueue() for why this is so.
+  const int64_t nstack =
+      cap_count + empty_count + nop_count + nmark + 1;  // + 1 for start inst
+  constexpr int64_t kIntMax = std::numeric_limits<int>::max();
+  if (q_slots <= 0 || q_slots > kIntMax || nstack <= 0 || nstack > kIntMax) {
+    init_failed_ = true;
+    return;
+  }
+
+  // Account for space needed for DFA, q0, q1, stack.
+  constexpr int64_t kDFABytes = static_cast<int64_t>(sizeof(DFA));
+  constexpr int64_t kIntBytes = static_cast<int64_t>(sizeof(int));
+  if (mem_budget_ < kDFABytes) {
+    init_failed_ = true;
+    return;
+  }
+  mem_budget_ -= kDFABytes;
+
+  const int64_t q_bytes = q_slots * (kIntBytes + kIntBytes) * 2;  // q0, q1
+  const int64_t stack_bytes = nstack * kIntBytes;                 // stack
+  if (mem_budget_ < q_bytes || mem_budget_ - q_bytes < stack_bytes) {
+    init_failed_ = true;
+    return;
+  }
+  mem_budget_ -= q_bytes;
+  mem_budget_ -= stack_bytes;
 
   state_budget_ = mem_budget_;
 
@@ -453,17 +532,20 @@ DFA::DFA(Prog* prog, Prog::MatchKind kind, int64_t max_mem)
   // if there is room for a larger number of states, say 20.
   // Note that a state stores list heads only, so we use the program
   // list count for the upper bound, not the program size.
-  int nnext = prog_->bytemap_range() + 1;  // + 1 for kByteEndText slot
-  int64_t one_state = sizeof(State) + nnext*sizeof(std::atomic<State*>) +
-                      (prog_->list_count()+nmark)*sizeof(int);
-  if (state_budget_ < 20*one_state) {
+  const int64_t nnext =
+      static_cast<int64_t>(prog_->bytemap_range()) + 1;  // + 1 for kByteEndText
+  const int64_t one_state =
+      static_cast<int64_t>(kStateNextOffset) +
+      nnext * static_cast<int64_t>(sizeof(std::atomic<State*>)) +
+      (static_cast<int64_t>(prog_->list_count()) + nmark) * kIntBytes;
+  if (one_state <= 0 || state_budget_ / 20 < one_state) {
     init_failed_ = true;
     return;
   }
 
-  q0_ = new Workq(prog_->size(), nmark);
-  q1_ = new Workq(prog_->size(), nmark);
-  stack_ = PODArray<int>(nstack);
+  q0_ = new Workq(prog_->size(), static_cast<int>(nmark));
+  q1_ = new Workq(prog_->size(), static_cast<int>(nmark));
+  stack_ = PODArray<int>(static_cast<int>(nstack));
 }
 
 DFA::~DFA() {
@@ -490,12 +572,12 @@ DFA::~DFA() {
 std::string DFA::DumpWorkq(Workq* q) {
   std::string s;
   const char* sep = "";
-  for (Workq::iterator it = q->begin(); it != q->end(); ++it) {
-    if (q->is_mark(*it)) {
+  for (int id : q->elems()) {
+    if (q->is_mark(id)) {
       s += "|";
       sep = "";
     } else {
-      s += absl::StrFormat("%s%d", sep, *it);
+      s += absl::StrFormat("%s%d", sep, id);
       sep = ",";
     }
   }
@@ -513,15 +595,15 @@ std::string DFA::DumpState(State* state) {
   std::string s;
   const char* sep = "";
   s += absl::StrFormat("(%p)", state);
-  for (int i = 0; i < state->ninst_; i++) {
-    if (state->inst_[i] == Mark) {
+  for (int id : state->inst()) {
+    if (id == Mark) {
       s += "|";
       sep = "";
-    } else if (state->inst_[i] == MatchSep) {
+    } else if (id == MatchSep) {
       s += "||";
       sep = "";
     } else {
-      s += absl::StrFormat("%s%d", sep, state->inst_[i]);
+      s += absl::StrFormat("%s%d", sep, id);
       sep = ",";
     }
   }
@@ -616,23 +698,28 @@ DFA::State* DFA::WorkqToCachedState(Workq* q, Workq* mq, uint32_t flag) {
   // the latter, it's implied between the instructions that compose a list.
   // Thus, because the information wasn't lost, the bug doesn't remanifest.
   PODArray<int> inst(q->size());
-  int n = 0;
+  absl::Span<int> inst_buf(inst.data(), static_cast<size_t>(inst.size()));
+  size_t n = 0;
   uint32_t needflags = 0;  // flags needed by kInstEmptyWidth instructions
   bool sawmatch = false;   // whether queue contains guaranteed kInstMatch
   bool sawmark = false;    // whether queue contains a Mark
+  const int prog_size = prog_->size();
   if (ExtraDebug)
     absl::FPrintF(stderr, "WorkqToCachedState %s [%#x]", DumpWorkq(q), flag);
-  for (Workq::iterator it = q->begin(); it != q->end(); ++it) {
-    int id = *it;
+  const absl::Span<const int> q_elems = q->elems();
+  for (size_t qi = 0; qi < q_elems.size(); ++qi) {
+    int id = q_elems[qi];
     if (sawmatch && (kind_ == Prog::kFirstMatch || q->is_mark(id)))
       break;
     if (q->is_mark(id)) {
-      if (n > 0 && inst[n-1] != Mark) {
+      if (n > 0 && inst_buf[n - 1] != Mark && n < inst_buf.size()) {
         sawmark = true;
-        inst[n++] = Mark;
+        inst_buf[n++] = Mark;
       }
       continue;
     }
+    if (id <= 0 || id >= prog_size)
+      continue;
     Prog::Inst* ip = prog_->inst(id);
     switch (ip->opcode()) {
       case kInstAltMatch:
@@ -642,7 +729,7 @@ DFA::State* DFA::WorkqToCachedState(Workq* q, Workq* mq, uint32_t flag) {
         // to indicate that it's all matches from here out.
         if (kind_ != Prog::kManyMatch &&
             (kind_ != Prog::kFirstMatch ||
-             (it == q->begin() && ip->greedy(prog_))) &&
+             (qi == 0 && ip->greedy(prog_))) &&
             (kind_ != Prog::kLongestMatch || !sawmark) &&
             (flag & kFlagMatch)) {
           if (ExtraDebug)
@@ -653,17 +740,17 @@ DFA::State* DFA::WorkqToCachedState(Workq* q, Workq* mq, uint32_t flag) {
       default:
         // Record iff id is the head of its list, which must
         // be the case if id-1 is the last of *its* list. :)
-        if (prog_->inst(id-1)->last())
-          inst[n++] = *it;
+        if (prog_->inst(id - 1)->last() && n < inst_buf.size())
+          inst_buf[n++] = id;
         if (ip->opcode() == kInstEmptyWidth)
-          needflags |= ip->empty();
+          needflags |= static_cast<uint32_t>(ip->empty());
         if (ip->opcode() == kInstMatch && !prog_->anchor_end())
           sawmatch = true;
         break;
     }
   }
-  ABSL_DCHECK_LE(n, q->size());
-  if (n > 0 && inst[n-1] == Mark)
+  ABSL_DCHECK_LE(n, inst_buf.size());
+  if (n > 0 && inst_buf[n - 1] == Mark)
     n--;
 
   // If there are no empty-width instructions waiting to execute,
@@ -700,16 +787,17 @@ DFA::State* DFA::WorkqToCachedState(Workq* q, Workq* mq, uint32_t flag) {
   // unordered state sets separated by Marks.  Sort each set
   // to canonicalize, to reduce the number of distinct sets stored.
   if (kind_ == Prog::kLongestMatch) {
-    int* ip = inst.data();
-    int* ep = ip + n;
-    while (ip < ep) {
-      int* markp = ip;
-      while (markp < ep && *markp != Mark)
-        markp++;
-      std::sort(ip, markp);
-      if (markp < ep)
-        markp++;
-      ip = markp;
+    absl::Span<int> active = inst_buf.subspan(0, n);
+    size_t i = 0;
+    while (i < active.size()) {
+      size_t mark = i;
+      while (mark < active.size() && active[mark] != Mark)
+        mark++;
+      absl::Span<int> segment = active.subspan(i, mark - i);
+      std::sort(segment.begin(), segment.end());
+      if (mark < active.size())
+        mark++;
+      i = mark;
     }
   }
 
@@ -717,41 +805,44 @@ DFA::State* DFA::WorkqToCachedState(Workq* q, Workq* mq, uint32_t flag) {
   // we have an unordered set of states (i.e. we don't have Marks)
   // and sorting will reduce the number of distinct sets stored.
   if (kind_ == Prog::kManyMatch) {
-    int* ip = inst.data();
-    int* ep = ip + n;
-    std::sort(ip, ep);
+    absl::Span<int> active = inst_buf.subspan(0, n);
+    std::sort(active.begin(), active.end());
   }
 
   // Append MatchSep and the match IDs in mq if necessary.
-  if (mq != NULL) {
-    inst[n++] = MatchSep;
-    for (Workq::iterator i = mq->begin(); i != mq->end(); ++i) {
-      int id = *i;
+  if (mq != NULL && n < inst_buf.size()) {
+    inst_buf[n++] = MatchSep;
+    for (int id : mq->elems()) {
+      if (id <= 0 || id >= prog_size)
+        continue;
       Prog::Inst* ip = prog_->inst(id);
-      if (ip->opcode() == kInstMatch)
-        inst[n++] = ip->match_id();
+      if (ip->opcode() == kInstMatch && n < inst_buf.size())
+        inst_buf[n++] = ip->match_id();
     }
   }
 
   // Save the needed empty-width flags in the top bits for use later.
   flag |= needflags << kFlagNeedShift;
 
-  State* state = CachedState(inst.data(), n, flag);
+  State* state = CachedState(inst_buf.subspan(0, n), flag);
   return state;
 }
 
-// Looks in the State cache for a State matching inst, ninst, flag.
+// Looks in the State cache for a State matching inst, flag.
 // If one is found, returns it.  If one is not found, allocates one,
 // inserts it in the cache, and returns it.
-DFA::State* DFA::CachedState(int* inst, int ninst, uint32_t flag) {
+DFA::State* DFA::CachedState(absl::Span<int> inst, uint32_t flag) {
   //mutex_.AssertHeld();
 
+  if (inst.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    mem_budget_ = -1;
+    return NULL;
+  }
+
   // Look in the cache for a pre-existing state.
-  // We have to initialise the struct like this because otherwise
-  // MSVC will complain about the flexible array member. :(
   State state;
-  state.inst_ = inst;
-  state.ninst_ = ninst;
+  state.inst_ = inst.data();
+  state.ninst_ = static_cast<int>(inst.size());
   state.flag_ = flag;
   StateSet::iterator it = state_cache_.find(&state);
   if (it != state_cache_.end()) {
@@ -765,31 +856,54 @@ DFA::State* DFA::CachedState(int* inst, int ninst, uint32_t flag) {
   // the state cache hash table seems to incur about 18 bytes per
   // State*. Worst case for non-small sets is it being half full, where each
   // value present takes up 1 byte hash sample plus the pointer itself.
-  const int kStateCacheOverhead = 18;
-  int nnext = prog_->bytemap_range() + 1;  // + 1 for kByteEndText slot
-  int mem = sizeof(State) + nnext*sizeof(std::atomic<State*>);
-  int instmem = ninst*sizeof(int);
-  if (mem_budget_ < mem + instmem + kStateCacheOverhead) {
+  constexpr int64_t kStateCacheOverhead = 18;
+  const size_t nnext =
+      static_cast<size_t>(prog_->bytemap_range()) + 1;  // + 1 for kByteEndText
+  const size_t mem = kStateNextOffset + nnext * sizeof(std::atomic<State*>);
+  if (inst.size() >
+      static_cast<size_t>(std::numeric_limits<int64_t>::max()) / sizeof(int)) {
     mem_budget_ = -1;
     return NULL;
   }
-  mem_budget_ -= mem + instmem + kStateCacheOverhead;
+  const int64_t mem64 = static_cast<int64_t>(mem);
+  const int64_t instmem64 = static_cast<int64_t>(inst.size() * sizeof(int));
+  if (mem_budget_ < kStateCacheOverhead ||
+      mem_budget_ - kStateCacheOverhead < mem64 ||
+      mem_budget_ - kStateCacheOverhead - mem64 < instmem64) {
+    mem_budget_ = -1;
+    return NULL;
+  }
+  mem_budget_ -= mem64 + instmem64 + kStateCacheOverhead;
+
+  static_assert(alignof(State) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__,
+                "DFA::State alignment exceeds default new alignment");
+  static_assert(alignof(std::atomic<State*>) <=
+                    __STDCPP_DEFAULT_NEW_ALIGNMENT__,
+                "atomic<State*> alignment exceeds default new alignment");
+  static_assert(std::is_trivially_destructible<State>::value,
+                "DFA::State must be trivially destructible");
+  static_assert(std::is_trivially_destructible<std::atomic<State*>>::value,
+                "atomic<State*> must be trivially destructible");
 
   // Allocate new state along with room for next_ and inst_.
   // inst_ is stored separately since it's colder; this also
   // means that the States for a given DFA are the same size
   // class, so the allocator can hopefully pack them better.
   char* space = std::allocator<char>().allocate(mem);
-  State* s = new (space) State;
-  (void) new (s->next_) std::atomic<State*>[nnext];
-  // Work around a unfortunate bug in older versions of libstdc++.
-  // (https://gcc.gnu.org/bugzilla/show_bug.cgi?id=64658)
-  for (int i = 0; i < nnext; i++)
-    (void) new (s->next_ + i) std::atomic<State*>(NULL);
-  s->inst_ = std::allocator<int>().allocate(ninst);
-  (void) new (s->inst_) int[ninst];
-  memmove(s->inst_, inst, instmem);
-  s->ninst_ = ninst;
+  absl::Span<char> storage(space, mem);
+  absl::Span<char> tail = storage.subspan(kStateNextOffset);
+  State* s = new (storage.data()) State;
+  std::atomic<State*>* next_arr =
+      new (tail.data()) std::atomic<State*>[nnext];
+  for (auto& slot : absl::MakeSpan(next_arr, nnext))
+    slot.store(NULL, std::memory_order_relaxed);
+  if (!inst.empty()) {
+    s->inst_ = std::allocator<int>().allocate(inst.size());
+    std::uninitialized_copy(inst.begin(), inst.end(), s->inst_);
+  } else {
+    s->inst_ = NULL;
+  }
+  s->ninst_ = static_cast<int>(inst.size());
   s->flag_ = flag;
   if (ExtraDebug)
     absl::FPrintF(stderr, " -> %s\n", DumpState(s));
@@ -801,18 +915,25 @@ DFA::State* DFA::CachedState(int* inst, int ninst, uint32_t flag) {
 
 // Clear the cache.  Must hold cache_mutex_.w or be in destructor.
 void DFA::ClearCache() {
+  if (state_cache_.empty())
+    return;
+  const size_t nnext =
+      static_cast<size_t>(prog_->bytemap_range()) + 1;  // + 1 for kByteEndText
+  const size_t mem = kStateNextOffset + nnext * sizeof(std::atomic<State*>);
   StateSet::iterator begin = state_cache_.begin();
   StateSet::iterator end = state_cache_.end();
   while (begin != end) {
     StateSet::iterator tmp = begin;
     ++begin;
+    State* s = *tmp;
     // Deallocate the instruction array, which is stored separately as above.
-    std::allocator<int>().deallocate((*tmp)->inst_, (*tmp)->ninst_);
+    if (s->inst_ != NULL && s->ninst_ > 0) {
+      std::allocator<int>().deallocate(s->inst_,
+                                       static_cast<size_t>(s->ninst_));
+    }
     // Deallocate the blob of memory that we allocated in DFA::CachedState().
     // We recompute mem in order to benefit from sized delete where possible.
-    int nnext = prog_->bytemap_range() + 1;  // + 1 for kByteEndText slot
-    int mem = sizeof(State) + nnext*sizeof(std::atomic<State*>);
-    std::allocator<char>().deallocate(reinterpret_cast<char*>(*tmp), mem);
+    std::allocator<char>().deallocate(reinterpret_cast<char*>(s), mem);
   }
   state_cache_.clear();
 }
@@ -820,22 +941,21 @@ void DFA::ClearCache() {
 // Copies insts in state s to the work queue q.
 void DFA::StateToWorkq(State* s, Workq* q) {
   q->clear();
-  for (int i = 0; i < s->ninst_; i++) {
-    if (s->inst_[i] == Mark) {
+  for (int inst_id : s->inst()) {
+    if (inst_id == Mark) {
       q->mark();
-    } else if (s->inst_[i] == MatchSep) {
+    } else if (inst_id == MatchSep) {
       // Nothing after this is an instruction!
       break;
     } else {
       // Explore from the head of the list.
-      AddToQueue(q, s->inst_[i], s->flag_ & kFlagEmptyMask);
+      AddToQueue(q, inst_id, s->flag_ & kFlagEmptyMask);
     }
   }
 }
 
 // Adds ip to the work queue, following empty arrows according to flag.
 void DFA::AddToQueue(Workq* q, int id, uint32_t flag) {
-
   // Use stack_ to hold our stack of instructions yet to process.
   // It was preallocated as follows:
   //   one entry per Capture;
@@ -845,12 +965,17 @@ void DFA::AddToQueue(Workq* q, int id, uint32_t flag) {
   // perform. (Each instruction can be processed at most once.)
   // When using marks, we also added nmark == prog_->size().
   // (Otherwise, nmark == 0.)
-  int* stk = stack_.data();
-  int nstk = 0;
+  absl::Span<int> stk(stack_.data(), static_cast<size_t>(stack_.size()));
+  size_t nstk = 0;
+  const int prog_size = prog_->size();
+  auto push = [&](int val) {
+    ABSL_DCHECK_LT(nstk, stk.size());
+    if (nstk < stk.size())
+      stk[nstk++] = val;
+  };
 
-  stk[nstk++] = id;
+  push(id);
   while (nstk > 0) {
-    ABSL_DCHECK_LE(nstk, stack_.size());
     id = stk[--nstk];
 
   Loop:
@@ -859,7 +984,7 @@ void DFA::AddToQueue(Workq* q, int id, uint32_t flag) {
       continue;
     }
 
-    if (id == 0)
+    if (id <= 0 || id >= prog_size)
       continue;
 
     // If ip is already on the queue, nothing to do.
@@ -880,15 +1005,15 @@ void DFA::AddToQueue(Workq* q, int id, uint32_t flag) {
 
       case kInstByteRange:  // just save these on the queue
       case kInstMatch:
-        if (ip->last())
+        if (ip->last() || id + 1 >= prog_size)
           break;
-        id = id+1;
+        id = id + 1;
         goto Loop;
 
       case kInstCapture:    // DFA treats captures as no-ops.
       case kInstNop:
-        if (!ip->last())
-          stk[nstk++] = id+1;
+        if (!ip->last() && id + 1 < prog_size)
+          push(id + 1);
 
         // If this instruction is the [00-FF]* loop at the beginning of
         // a leftmost-longest unanchored search, separate with a Mark so
@@ -896,21 +1021,23 @@ void DFA::AddToQueue(Workq* q, int id, uint32_t flag) {
         // the input string) are lower priority than current threads.
         if (ip->opcode() == kInstNop && q->maxmark() > 0 &&
             id == prog_->start_unanchored() && id != prog_->start())
-          stk[nstk++] = Mark;
+          push(Mark);
         id = ip->out();
         goto Loop;
 
       case kInstAltMatch:
         ABSL_DCHECK(!ip->last());
-        id = id+1;
+        if (id + 1 >= prog_size)
+          break;
+        id = id + 1;
         goto Loop;
 
       case kInstEmptyWidth:
-        if (!ip->last())
-          stk[nstk++] = id+1;
+        if (!ip->last() && id + 1 < prog_size)
+          push(id + 1);
 
         // Continue on if we have all the right flag bits.
-        if (ip->empty() & ~flag)
+        if (static_cast<uint32_t>(ip->empty()) & ~flag)
           break;
         id = ip->out();
         goto Loop;
@@ -936,11 +1063,11 @@ void DFA::AddToQueue(Workq* q, int id, uint32_t flag) {
 // exhibited by existing implementations).
 void DFA::RunWorkqOnEmptyString(Workq* oldq, Workq* newq, uint32_t flag) {
   newq->clear();
-  for (Workq::iterator i = oldq->begin(); i != oldq->end(); ++i) {
-    if (oldq->is_mark(*i))
+  for (int id : oldq->elems()) {
+    if (oldq->is_mark(id))
       AddToQueue(newq, Mark, flag);
     else
-      AddToQueue(newq, *i, flag);
+      AddToQueue(newq, id, flag);
   }
 }
 
@@ -953,14 +1080,18 @@ void DFA::RunWorkqOnByte(Workq* oldq, Workq* newq,
   //mutex_.AssertHeld();
 
   newq->clear();
-  for (Workq::iterator i = oldq->begin(); i != oldq->end(); ++i) {
-    if (oldq->is_mark(*i)) {
+  const int prog_size = prog_->size();
+  const absl::Span<const int> old_elems = oldq->elems();
+  for (size_t idx = 0; idx < old_elems.size(); ++idx) {
+    int id = old_elems[idx];
+    if (oldq->is_mark(id)) {
       if (*ismatch)
         return;
       newq->mark();
       continue;
     }
-    int id = *i;
+    if (id <= 0 || id >= prog_size)
+      continue;
     Prog::Inst* ip = prog_->inst(id);
     switch (ip->opcode()) {
       default:
@@ -981,14 +1112,22 @@ void DFA::RunWorkqOnByte(Workq* oldq, Workq* newq,
         if (ip->hint() != 0) {
           // We have a hint, but we must cancel out the
           // increment that will occur after the break.
-          i += ip->hint() - 1;
+          size_t step = static_cast<size_t>(ip->hint() - 1);
+          if (step < old_elems.size() - idx)
+            idx += step;
+          else
+            idx = old_elems.size() - 1;
         } else {
           // We have no hint, so we must find the end
           // of the current list and then skip to it.
-          Prog::Inst* ip0 = ip;
-          while (!ip->last())
-            ++ip;
-          i += ip - ip0;
+          int scan = id;
+          while (scan + 1 < prog_size && !prog_->inst(scan)->last())
+            ++scan;
+          size_t step = static_cast<size_t>(scan - id);
+          if (step < old_elems.size() - idx)
+            idx += step;
+          else
+            idx = old_elems.size() - 1;
         }
         break;
 
@@ -1044,7 +1183,9 @@ DFA::State* DFA::RunStateOnByte(State* state, int c) {
   }
 
   // If someone else already computed this, return it.
-  State* ns = state->next_[ByteMap(c)].load(std::memory_order_relaxed);
+  const size_t nnext = static_cast<size_t>(prog_->bytemap_range()) + 1;
+  const size_t slot = static_cast<size_t>(ByteMap(c));
+  State* ns = StateNext(state, nnext)[slot].load(std::memory_order_relaxed);
   if (ns != NULL)
     return ns;
 
@@ -1109,7 +1250,7 @@ DFA::State* DFA::RunStateOnByte(State* state, int c) {
   // Write barrier before updating state->next_ so that the
   // main search loop can proceed without any locking, for speed.
   // (Otherwise it would need one mutex operation per input byte.)
-  state->next_[ByteMap(c)].store(ns, std::memory_order_release);
+  StateNext(state, nnext)[slot].store(ns, std::memory_order_release);
   return ns;
 }
 
@@ -1194,8 +1335,8 @@ void DFA::ResetCache(RWLocker* cache_lock) {
   });
 
   // Clear the cache, reset the memory budget.
-  for (int i = 0; i < kMaxStart; i++)
-    start_[i].start.store(NULL, std::memory_order_relaxed);
+  for (StartInfo& info : start_)
+    info.start.store(NULL, std::memory_order_relaxed);
   ClearCache();
   mem_budget_ = state_budget_;
 }
@@ -1219,7 +1360,7 @@ void DFA::ResetCache(RWLocker* cache_lock) {
 class DFA::StateSaver {
  public:
   explicit StateSaver(DFA* dfa, State* state);
-  ~StateSaver();
+  ~StateSaver() = default;
 
   // Recreates and returns a state equivalent to the
   // original state passed to the constructor.
@@ -1230,12 +1371,11 @@ class DFA::StateSaver {
   State* Restore();
 
  private:
-  DFA* dfa_;         // the DFA to use
-  int* inst_;        // saved info from State
-  int ninst_;
+  DFA* dfa_;               // the DFA to use
+  std::vector<int> inst_;  // saved info from State
   uint32_t flag_;
-  bool is_special_;  // whether original state was special
-  State* special_;   // if is_special_, the original state
+  bool is_special_;        // whether original state was special
+  State* special_;         // if is_special_, the original state
 
   StateSaver(const StateSaver&) = delete;
   StateSaver& operator=(const StateSaver&) = delete;
@@ -1244,8 +1384,6 @@ class DFA::StateSaver {
 DFA::StateSaver::StateSaver(DFA* dfa, State* state) {
   dfa_ = dfa;
   if (state <= SpecialStateMax) {
-    inst_ = NULL;
-    ninst_ = 0;
     flag_ = 0;
     is_special_ = true;
     special_ = state;
@@ -1254,21 +1392,15 @@ DFA::StateSaver::StateSaver(DFA* dfa, State* state) {
   is_special_ = false;
   special_ = NULL;
   flag_ = state->flag_;
-  ninst_ = state->ninst_;
-  inst_ = new int[ninst_];
-  memmove(inst_, state->inst_, ninst_*sizeof inst_[0]);
-}
-
-DFA::StateSaver::~StateSaver() {
-  if (!is_special_)
-    delete[] inst_;
+  absl::Span<const int> inst = state->inst();
+  inst_.assign(inst.begin(), inst.end());
 }
 
 DFA::State* DFA::StateSaver::Restore() {
   if (is_special_)
     return special_;
   absl::MutexLock l(dfa_->mutex_);
-  State* s = dfa_->CachedState(inst_, ninst_, flag_);
+  State* s = dfa_->CachedState(absl::MakeSpan(inst_), flag_);
   if (s == NULL)
     ABSL_LOG(DFATAL) << "StateSaver failed to restore state.";
   return s;
@@ -1337,8 +1469,93 @@ DFA::State* DFA::StateSaver::Restore() {
 // When s->next[c]->IsMatch(), it means that there is a match ending just
 // *before* byte c.
 
+ABSL_ATTRIBUTE_NOINLINE
+static void RecordMatches(const DFA::State* s, SparseSet* matches) {
+  absl::Span<const int> inst = s->inst();
+  for (size_t i = inst.size(); i > 0; --i) {
+    int id = inst[i - 1];
+    if (id == MatchSep)
+      break;
+    if (id >= 0 && id < matches->max_size())
+      matches->insert(id);
+  }
+}
+
+DFA::State* DFA::HandleStateMiss(SearchParams* params, State*& s, int c,
+                                 ResetState* reset, size_t pos,
+                                 bool run_forward) {
+  State* ns = RunStateOnByteUnlocked(s, c);
+  if (ns != NULL)
+    return ns;
+
+  // After we reset the cache, we hold cache_mutex exclusively,
+  // so if reset->has_reset is true, it means we filled the DFA state
+  // cache with this search alone (without any other threads).
+  // Benchmarks show that doing a state computation on every
+  // byte runs at about 0.2 MB/s, while the NFA (nfa.cc) can do the
+  // same at about 2 MB/s.  Unless we're processing an average
+  // of 10 bytes per state computation, fail so that RE2 can
+  // fall back to the NFA.  However, RE2::Set cannot fall back,
+  // so we just have to keep on keeping on in that case.
+  if (dfa_should_bail_when_slow && reset->has_reset &&
+      kind_ != Prog::kManyMatch) {
+    size_t bytes_since_reset =
+        run_forward ? (pos - reset->pos) : (reset->pos - pos);
+    if (bytes_since_reset / 10 < state_cache_.size()) {
+      params->failed = true;
+      return NULL;
+    }
+  }
+  reset->has_reset = true;
+  reset->pos = pos;
+
+  // Prepare to save start and s across the reset.
+  StateSaver save_start(this, params->start);
+  StateSaver save_s(this, s);
+
+  // Discard all the States in the cache.
+  ResetCache(params->cache_lock);
+
+  // Restore start and s so we can continue.
+  if ((params->start = save_start.Restore()) == NULL ||
+      (s = save_s.Restore()) == NULL) {
+    // Restore already did ABSL_LOG(DFATAL).
+    params->failed = true;
+    return NULL;
+  }
+  ns = RunStateOnByteUnlocked(s, c);
+  if (ns == NULL) {
+    ABSL_LOG(DFATAL) << "RunStateOnByteUnlocked failed after ResetCache";
+    params->failed = true;
+    return NULL;
+  }
+  return ns;
+}
+
+DFA::State* DFA::HandleEndStateMiss(SearchParams* params, State*& s,
+                                    int lastbyte) {
+  State* ns = RunStateOnByteUnlocked(s, lastbyte);
+  if (ns != NULL)
+    return ns;
+
+  StateSaver save_s(this, s);
+  ResetCache(params->cache_lock);
+  if ((s = save_s.Restore()) == NULL) {
+    params->failed = true;
+    return NULL;
+  }
+  ns = RunStateOnByteUnlocked(s, lastbyte);
+  if (ns == NULL) {
+    ABSL_LOG(DFATAL) << "RunStateOnByteUnlocked failed after Reset";
+    params->failed = true;
+    return NULL;
+  }
+  return ns;
+}
+
 // The generic search loop.  Searches text for a match, returning
-// the pointer to the end of the chosen match, or NULL if no match.
+// whether a match was found and setting params->ep_offset to the
+// end offset in text of the chosen match.
 // The bools are equal to the same-named variables in params, but
 // making them function arguments lets the inliner specialize
 // this function to each combination (see two paragraphs above).
@@ -1347,18 +1564,16 @@ template <bool can_prefix_accel,
           bool run_forward>
 inline bool DFA::InlinedSearchLoop(SearchParams* params) {
   State* start = params->start;
-  const uint8_t* bp = BytePtr(params->text.data());  // start of text
-  const uint8_t* p = bp;                             // text scanning point
-  const uint8_t* ep = BytePtr(params->text.data() +
-                              params->text.size());  // end of text
-  const uint8_t* resetp = NULL;                      // p at last cache reset
-  if (!run_forward) {
-    using std::swap;
-    swap(p, ep);
-  }
+  const absl::string_view text = params->text;
+  const absl::string_view context = params->context;
+  const size_t text_size = text.size();
+  const size_t text_offset = params->text_offset;
+  size_t pos = run_forward ? 0 : text_size;  // text scanning offset
+  ResetState reset;
 
-  const uint8_t* bytemap = prog_->bytemap();
-  const uint8_t* lastmatch = NULL;   // most recent matching position in text
+  const absl::Span<const uint8_t> bytemap(prog_->bytemap(), 256);
+  const size_t nnext = static_cast<size_t>(prog_->bytemap_range()) + 1;
+  size_t lastmatch = 0;  // most recent matching offset in text
   bool matched = false;
 
   State* s = start;
@@ -1367,46 +1582,45 @@ inline bool DFA::InlinedSearchLoop(SearchParams* params) {
 
   if (s->IsMatch()) {
     matched = true;
-    lastmatch = p;
+    lastmatch = pos;
     if (ExtraDebug)
       absl::FPrintF(stderr, "match @stx! [%s]\n", DumpState(s));
-    if (params->matches != NULL) {
-      for (int i = s->ninst_ - 1; i >= 0; i--) {
-        int id = s->inst_[i];
-        if (id == MatchSep)
-          break;
-        params->matches->insert(id);
-      }
-    }
+    if (params->matches != NULL && kind_ == Prog::kManyMatch)
+      RecordMatches(s, params->matches);
     if (want_earliest_match) {
-      params->ep = reinterpret_cast<const char*>(lastmatch);
+      params->ep_offset = lastmatch;
       return true;
     }
   }
 
-  while (p != ep) {
+  while (run_forward ? (pos < text_size) : (pos > 0)) {
     if (ExtraDebug)
-      absl::FPrintF(stderr, "@%d: %s\n", p - bp, DumpState(s));
+      absl::FPrintF(stderr, "@%zu: %s\n", pos, DumpState(s));
 
-    if (can_prefix_accel && s == start) {
-      // In start state, only way out is to find the prefix,
-      // so we use prefix accel (e.g. memchr) to skip ahead.
-      // If not found, we can skip to the end of the string.
-      p = BytePtr(prog_->PrefixAccel(p, ep - p));
-      if (p == NULL) {
-        p = ep;
-        break;
+    if constexpr (can_prefix_accel && run_forward) {
+      if (s == start) {
+        // In start state, only way out is to find the prefix,
+        // so we use prefix accel (e.g. memchr) to skip ahead.
+        // If not found, we can skip to the end of the string.
+        const void* found =
+            prog_->PrefixAccel(OffsetPtr(text, pos), text_size - pos);
+        if (found == NULL) {
+          pos = text_size;
+          break;
+        }
+        pos = static_cast<size_t>(
+            static_cast<const char*>(found) - text.data());
       }
     }
 
-    int c;
-    if (run_forward)
-      c = *p++;
+    uint8_t c;
+    if constexpr (run_forward)
+      c = static_cast<uint8_t>(text[pos++]);
     else
-      c = *--p;
+      c = static_cast<uint8_t>(text[--pos]);
 
     // Note that multiple threads might be consulting
-    // s->next_[bytemap[c]] simultaneously.
+    // StateNext(s, nnext)[bytemap[c]] simultaneously.
     // RunStateOnByte takes care of the appropriate locking,
     // including a memory barrier so that the unlocked access
     // (sometimes known as "double-checked locking") is safe.
@@ -1423,80 +1637,41 @@ inline bool DFA::InlinedSearchLoop(SearchParams* params) {
     // Okay to use bytemap[] not ByteMap() here, because
     // c is known to be an actual byte and not kByteEndText.
 
-    State* ns = s->next_[bytemap[c]].load(std::memory_order_acquire);
-    if (ns == NULL) {
-      ns = RunStateOnByteUnlocked(s, c);
-      if (ns == NULL) {
-        // After we reset the cache, we hold cache_mutex exclusively,
-        // so if resetp != NULL, it means we filled the DFA state
-        // cache with this search alone (without any other threads).
-        // Benchmarks show that doing a state computation on every
-        // byte runs at about 0.2 MB/s, while the NFA (nfa.cc) can do the
-        // same at about 2 MB/s.  Unless we're processing an average
-        // of 10 bytes per state computation, fail so that RE2 can
-        // fall back to the NFA.  However, RE2::Set cannot fall back,
-        // so we just have to keep on keeping on in that case.
-        if (dfa_should_bail_when_slow && resetp != NULL &&
-            static_cast<size_t>(p - resetp) < 10*state_cache_.size() &&
-            kind_ != Prog::kManyMatch) {
-          params->failed = true;
-          return false;
-        }
-        resetp = p;
-
-        // Prepare to save start and s across the reset.
-        StateSaver save_start(this, start);
-        StateSaver save_s(this, s);
-
-        // Discard all the States in the cache.
-        ResetCache(params->cache_lock);
-
-        // Restore start and s so we can continue.
-        if ((start = save_start.Restore()) == NULL ||
-            (s = save_s.Restore()) == NULL) {
-          // Restore already did ABSL_LOG(DFATAL).
-          params->failed = true;
-          return false;
-        }
-        ns = RunStateOnByteUnlocked(s, c);
-        if (ns == NULL) {
-          ABSL_LOG(DFATAL) << "RunStateOnByteUnlocked failed after ResetCache";
-          params->failed = true;
-          return false;
-        }
-      }
+    State* ns = StateNext(s, nnext)[bytemap[c]].load(std::memory_order_acquire);
+    if (ABSL_PREDICT_FALSE(ns == NULL)) {
+      State* saved_s = s;
+      ns = HandleStateMiss(params, saved_s, c, &reset, pos, run_forward);
+      if (ns == NULL)
+        return false;
+      if constexpr (can_prefix_accel && run_forward)
+        start = params->start;
+      s = saved_s;
     }
-    if (ns <= SpecialStateMax) {
+    if (ABSL_PREDICT_FALSE(ns <= SpecialStateMax)) {
       if (ns == DeadState) {
-        params->ep = reinterpret_cast<const char*>(lastmatch);
+        params->ep_offset = lastmatch;
         return matched;
       }
       // FullMatchState
-      params->ep = reinterpret_cast<const char*>(ep);
+      params->ep_offset = run_forward ? text_size : 0;
       return true;
     }
 
     s = ns;
-    if (s->IsMatch()) {
+    if (ABSL_PREDICT_FALSE(s->IsMatch())) {
       matched = true;
       // The DFA notices the match one byte late,
-      // so adjust p before using it in the match.
-      if (run_forward)
-        lastmatch = p - 1;
+      // so adjust pos before using it in the match.
+      if constexpr (run_forward)
+        lastmatch = pos - 1;
       else
-        lastmatch = p + 1;
+        lastmatch = pos + 1;
       if (ExtraDebug)
-        absl::FPrintF(stderr, "match @%d! [%s]\n", lastmatch - bp, DumpState(s));
-      if (params->matches != NULL) {
-        for (int i = s->ninst_ - 1; i >= 0; i--) {
-          int id = s->inst_[i];
-          if (id == MatchSep)
-            break;
-          params->matches->insert(id);
-        }
-      }
+        absl::FPrintF(stderr, "match @%zu! [%s]\n", lastmatch, DumpState(s));
+      if (params->matches != NULL && kind_ == Prog::kManyMatch)
+        RecordMatches(s, params->matches);
       if (want_earliest_match) {
-        params->ep = reinterpret_cast<const char*>(lastmatch);
+        params->ep_offset = lastmatch;
         return true;
       }
     }
@@ -1508,63 +1683,48 @@ inline bool DFA::InlinedSearchLoop(SearchParams* params) {
     absl::FPrintF(stderr, "@etx: %s\n", DumpState(s));
 
   int lastbyte;
-  if (run_forward) {
-    if (EndPtr(params->text) == EndPtr(params->context))
+  if constexpr (run_forward) {
+    if (text_offset + text_size == context.size())
       lastbyte = kByteEndText;
     else
-      lastbyte = EndPtr(params->text)[0] & 0xFF;
+      lastbyte = static_cast<uint8_t>(context[text_offset + text_size]);
   } else {
-    if (BeginPtr(params->text) == BeginPtr(params->context))
+    if (text_offset == 0)
       lastbyte = kByteEndText;
     else
-      lastbyte = BeginPtr(params->text)[-1] & 0xFF;
+      lastbyte = static_cast<uint8_t>(context[text_offset - 1]);
   }
 
-  State* ns = s->next_[ByteMap(lastbyte)].load(std::memory_order_acquire);
-  if (ns == NULL) {
-    ns = RunStateOnByteUnlocked(s, lastbyte);
-    if (ns == NULL) {
-      StateSaver save_s(this, s);
-      ResetCache(params->cache_lock);
-      if ((s = save_s.Restore()) == NULL) {
-        params->failed = true;
-        return false;
-      }
-      ns = RunStateOnByteUnlocked(s, lastbyte);
-      if (ns == NULL) {
-        ABSL_LOG(DFATAL) << "RunStateOnByteUnlocked failed after Reset";
-        params->failed = true;
-        return false;
-      }
-    }
+  const size_t last_slot = static_cast<size_t>(ByteMap(lastbyte));
+  State* ns = StateNext(s, nnext)[last_slot].load(std::memory_order_acquire);
+  if (ABSL_PREDICT_FALSE(ns == NULL)) {
+    State* saved_s = s;
+    ns = HandleEndStateMiss(params, saved_s, lastbyte);
+    if (ns == NULL)
+      return false;
+    s = saved_s;
   }
   if (ns <= SpecialStateMax) {
     if (ns == DeadState) {
-      params->ep = reinterpret_cast<const char*>(lastmatch);
+      params->ep_offset = lastmatch;
       return matched;
     }
     // FullMatchState
-    params->ep = reinterpret_cast<const char*>(ep);
+    params->ep_offset = run_forward ? text_size : 0;
     return true;
   }
 
   s = ns;
   if (s->IsMatch()) {
     matched = true;
-    lastmatch = p;
+    lastmatch = pos;
     if (ExtraDebug)
       absl::FPrintF(stderr, "match @etx! [%s]\n", DumpState(s));
-    if (params->matches != NULL) {
-      for (int i = s->ninst_ - 1; i >= 0; i--) {
-        int id = s->inst_[i];
-        if (id == MatchSep)
-          break;
-        params->matches->insert(id);
-      }
-    }
+    if (params->matches != NULL && kind_ == Prog::kManyMatch)
+      RecordMatches(s, params->matches);
   }
 
-  params->ep = reinterpret_cast<const char*>(lastmatch);
+  params->ep_offset = lastmatch;
   return matched;
 }
 
@@ -1599,7 +1759,7 @@ bool DFA::SearchTTT(SearchParams* params) {
 bool DFA::FastSearchLoop(SearchParams* params) {
   // Because the methods are private, the Searches array
   // cannot be declared at top level.
-  static bool (DFA::*Searches[])(SearchParams*) = {
+  static constexpr std::array<bool (DFA::*)(SearchParams*), 8> kSearches = {
     &DFA::SearchFFF,
     &DFA::SearchFFT,
     &DFA::SearchFTF,
@@ -1610,10 +1770,10 @@ bool DFA::FastSearchLoop(SearchParams* params) {
     &DFA::SearchTTT,
   };
 
-  int index = 4 * params->can_prefix_accel +
-              2 * params->want_earliest_match +
-              1 * params->run_forward;
-  return (this->*Searches[index])(params);
+  size_t index = 4 * static_cast<size_t>(params->can_prefix_accel) +
+                 2 * static_cast<size_t>(params->want_earliest_match) +
+                 1 * static_cast<size_t>(params->run_forward);
+  return (this->*kSearches[index])(params);
 }
 
 
@@ -1648,23 +1808,29 @@ bool DFA::AnalyzeSearch(SearchParams* params) {
   absl::string_view context = params->context;
 
   // Sanity check: make sure that text lies within context.
-  if (BeginPtr(text) < BeginPtr(context) || EndPtr(text) > EndPtr(context)) {
+  if (!ContainsText(context, text)) {
     ABSL_LOG(DFATAL) << "context does not contain text";
     params->start = DeadState;
     return true;
   }
+  const size_t text_offset =
+      (text.data() == NULL)
+          ? 0
+          : static_cast<size_t>(text.data() - context.data());
+  params->text_offset = text_offset;
 
   // Determine correct search type.
-  int start;
+  size_t start;
   uint32_t flags;
   if (params->run_forward) {
-    if (BeginPtr(text) == BeginPtr(context)) {
+    if (text_offset == 0) {
       start = kStartBeginText;
       flags = kEmptyBeginText|kEmptyBeginLine;
-    } else if (BeginPtr(text)[-1] == '\n') {
+    } else if (context[text_offset - 1] == '\n') {
       start = kStartBeginLine;
       flags = kEmptyBeginLine;
-    } else if (Prog::IsWordChar(BeginPtr(text)[-1] & 0xFF)) {
+    } else if (Prog::IsWordChar(
+                   static_cast<uint8_t>(context[text_offset - 1]))) {
       start = kStartAfterWordChar;
       flags = kFlagLastWord;
     } else {
@@ -1672,13 +1838,14 @@ bool DFA::AnalyzeSearch(SearchParams* params) {
       flags = 0;
     }
   } else {
-    if (EndPtr(text) == EndPtr(context)) {
+    if (text_offset + text.size() == context.size()) {
       start = kStartBeginText;
       flags = kEmptyBeginText|kEmptyBeginLine;
-    } else if (EndPtr(text)[0] == '\n') {
+    } else if (context[text_offset + text.size()] == '\n') {
       start = kStartBeginLine;
       flags = kEmptyBeginLine;
-    } else if (Prog::IsWordChar(EndPtr(text)[0] & 0xFF)) {
+    } else if (Prog::IsWordChar(
+                   static_cast<uint8_t>(context[text_offset + text.size()]))) {
       start = kStartAfterWordChar;
       flags = kFlagLastWord;
     } else {
@@ -1704,12 +1871,13 @@ bool DFA::AnalyzeSearch(SearchParams* params) {
 
   params->start = info->start.load(std::memory_order_acquire);
 
-  // Even if we could prefix accel, we cannot do so when anchored and,
-  // less obviously, we cannot do so when we are going to need flags.
-  // This trick works only when there is a single byte that leads to a
-  // different state!
+  // Even if we could prefix accel, we cannot do so when anchored, when running
+  // backward (PrefixAccel only scans forward), or, less obviously, when we are
+  // going to need flags.  This trick works only when there is a single byte
+  // that leads to a different state!
   if (prog_->can_prefix_accel() &&
       !params->anchored &&
+      params->run_forward &&
       params->start > SpecialStateMax &&
       params->start->flag_ >> kFlagNeedShift == 0)
     params->can_prefix_accel = true;
@@ -1751,9 +1919,13 @@ bool DFA::AnalyzeSearchHelper(SearchParams* params, StartInfo* info,
 // The actual DFA search: calls AnalyzeSearch and then FastSearchLoop.
 bool DFA::Search(absl::string_view text, absl::string_view context,
                  bool anchored, bool want_earliest_match, bool run_forward,
-                 bool* failed, const char** epp, SparseSet* matches) {
-  *epp = NULL;
+                 bool* failed, size_t* ep_offset, SparseSet* matches) {
+  *ep_offset = 0;
   if (!ok()) {
+    *failed = true;
+    return false;
+  }
+  if (matches != NULL && kind_ != Prog::kManyMatch) {
     *failed = true;
     return false;
   }
@@ -1770,8 +1942,6 @@ bool DFA::Search(absl::string_view text, absl::string_view context,
   params.anchored = anchored;
   params.want_earliest_match = want_earliest_match;
   params.run_forward = run_forward;
-  // matches should be null except when using RE2::Set.
-  ABSL_DCHECK(matches == NULL || kind_ == Prog::kManyMatch);
   params.matches = matches;
 
   if (!AnalyzeSearch(&params)) {
@@ -1782,9 +1952,9 @@ bool DFA::Search(absl::string_view text, absl::string_view context,
     return false;
   if (params.start == FullMatchState) {
     if (run_forward == want_earliest_match)
-      *epp = text.data();
+      *ep_offset = 0;
     else
-      *epp = text.data() + text.size();
+      *ep_offset = text.size();
     return true;
   }
   if (ExtraDebug)
@@ -1794,7 +1964,7 @@ bool DFA::Search(absl::string_view text, absl::string_view context,
     *failed = true;
     return false;
   }
-  *epp = params.ep;
+  *ep_offset = params.ep_offset;
   return ret;
 }
 
@@ -1844,19 +2014,48 @@ void Prog::DeleteDFA(DFA* dfa) {
 bool Prog::SearchDFA(absl::string_view text, absl::string_view context,
                      Anchor anchor, MatchKind kind, absl::string_view* match0,
                      bool* failed, SparseSet* matches) {
+  bool local_failed = false;
+  if (failed == NULL)
+    failed = &local_failed;
   *failed = false;
 
-  if (context.data() == NULL)
+  if (size() <= 0 || bytemap_range() <= 0 || bytemap_range() > 256) {
+    *failed = true;
+    return false;
+  }
+  if (text.data() == NULL && text.size() != 0) {
+    ABSL_LOG(DFATAL) << "null text with non-zero size";
+    return false;
+  }
+  if (context.data() == NULL) {
+    if (context.size() != 0) {
+      ABSL_LOG(DFATAL) << "null context with non-zero size";
+      return false;
+    }
     context = text;
+  }
+  if (matches != NULL && kind != kManyMatch) {
+    *failed = true;
+    return false;
+  }
+  if (!ContainsText(context, text)) {
+    ABSL_LOG(DFATAL) << "context does not contain text";
+    return false;
+  }
+
   bool caret = anchor_start();
   bool dollar = anchor_end();
   if (reversed_) {
     using std::swap;
     swap(caret, dollar);
   }
-  if (caret && BeginPtr(context) != BeginPtr(text))
+  const size_t text_offset =
+      (text.data() == NULL)
+          ? 0
+          : static_cast<size_t>(text.data() - context.data());
+  if (caret && text_offset != 0)
     return false;
-  if (dollar && EndPtr(context) != EndPtr(text))
+  if (dollar && text_offset + text.size() != context.size())
     return false;
 
   // Handle full match by running an anchored longest match
@@ -1885,10 +2084,17 @@ bool Prog::SearchDFA(absl::string_view text, absl::string_view context,
   }
 
   DFA* dfa = GetDFA(kind);
-  const char* ep;
+  if (dfa == NULL || dfa->kind() != kind) {
+    *failed = true;
+    hooks::GetDFASearchFailureHook()({
+        // Nothing yet...
+    });
+    return false;
+  }
+  size_t ep_offset = 0;
   bool matched = dfa->Search(text, context, anchored,
                              want_earliest_match, !reversed_,
-                             failed, &ep, matches);
+                             failed, &ep_offset, matches);
   if (*failed) {
     hooks::GetDFASearchFailureHook()({
         // Nothing yet...
@@ -1897,19 +2103,19 @@ bool Prog::SearchDFA(absl::string_view text, absl::string_view context,
   }
   if (!matched)
     return false;
-  if (endmatch && ep != (reversed_ ? text.data() : text.data() + text.size()))
+  if (endmatch && ep_offset != (reversed_ ? 0 : text.size()))
     return false;
 
   // If caller cares, record the boundary of the match.
   // We only know where it ends, so use the boundary of text
   // as the beginning.
   if (match0) {
+    absl::string_view matched_view = text;
     if (reversed_)
-      *match0 =
-          absl::string_view(ep, static_cast<size_t>(text.data() + text.size() - ep));
+      matched_view.remove_prefix(ep_offset);
     else
-      *match0 =
-          absl::string_view(text.data(), static_cast<size_t>(ep - text.data()));
+      matched_view.remove_suffix(text.size() - ep_offset);
+    *match0 = matched_view;
   }
   return true;
 }
@@ -1938,18 +2144,22 @@ int DFA::BuildAllStates(const Prog::DFAStateCallback& cb) {
   q.push_back(params.start);
 
   // Compute the input bytes needed to cover all of the next pointers.
-  int nnext = prog_->bytemap_range() + 1;  // + 1 for kByteEndText slot
-  std::vector<int> input(nnext);
-  for (int c = 0; c < 256; c++) {
-    int b = prog_->bytemap()[c];
-    while (c < 256-1 && prog_->bytemap()[c+1] == b)
+  const int bytemap_range = prog_->bytemap_range();
+  const size_t nnext =
+      static_cast<size_t>(bytemap_range) + 1;  // + 1 for kByteEndText slot
+  const absl::Span<const uint8_t> bytemap(prog_->bytemap(), 256);
+  std::vector<int> input(nnext, 0);
+  for (size_t c = 0; c < bytemap.size(); c++) {
+    int b = bytemap[c];
+    while (c + 1 < bytemap.size() && bytemap[c + 1] == b)
       c++;
-    input[b] = c;
+    if (b >= 0 && static_cast<size_t>(b) < static_cast<size_t>(bytemap_range))
+      input[static_cast<size_t>(b)] = static_cast<int>(c);
   }
-  input[prog_->bytemap_range()] = kByteEndText;
+  input[static_cast<size_t>(bytemap_range)] = kByteEndText;
 
   // Scratch space for the output.
-  std::vector<int> output(nnext);
+  std::vector<int> output(nnext, -1);
 
   // Flood to expand every state.
   bool oom = false;
@@ -1962,15 +2172,22 @@ int DFA::BuildAllStates(const Prog::DFAStateCallback& cb) {
         oom = true;
         break;
       }
+      const size_t slot = static_cast<size_t>(ByteMap(c));
       if (ns == DeadState) {
-        output[ByteMap(c)] = -1;
+        if (slot < output.size())
+          output[slot] = -1;
         continue;
       }
       if (m.find(ns) == m.end()) {
+        if (m.size() >= static_cast<size_t>(std::numeric_limits<int>::max())) {
+          oom = true;
+          break;
+        }
         m.emplace(ns, static_cast<int>(m.size()));
         q.push_back(ns);
       }
-      output[ByteMap(c)] = m[ns];
+      if (slot < output.size())
+        output[slot] = m[ns];
     }
     if (cb)
       cb(oom ? NULL : output.data(),
@@ -1984,13 +2201,18 @@ int DFA::BuildAllStates(const Prog::DFAStateCallback& cb) {
 
 // Build out all states in DFA for kind.  Returns number of states.
 int Prog::BuildEntireDFA(MatchKind kind, const DFAStateCallback& cb) {
-  return GetDFA(kind)->BuildAllStates(cb);
+  if (size() <= 0 || bytemap_range() <= 0 || bytemap_range() > 256)
+    return 0;
+  DFA* dfa = GetDFA(kind);
+  if (dfa == NULL)
+    return 0;
+  return dfa->BuildAllStates(cb);
 }
 
 // Computes min and max for matching string.
 // Won't return strings bigger than maxlen.
 bool DFA::PossibleMatchRange(std::string* min, std::string* max, int maxlen) {
-  if (!ok())
+  if (!ok() || min == NULL || max == NULL || maxlen < 0)
     return false;
 
   // NOTE: if future users of PossibleMatchRange want more precision when
@@ -2127,9 +2349,15 @@ bool DFA::PossibleMatchRange(std::string* min, std::string* max, int maxlen) {
 
 // PossibleMatchRange for a Prog.
 bool Prog::PossibleMatchRange(std::string* min, std::string* max, int maxlen) {
+  if (min == NULL || max == NULL || maxlen < 0 ||
+      size() <= 0 || bytemap_range() <= 0 || bytemap_range() > 256)
+    return false;
   // Have to use dfa_longest_ to get all strings for full matches.
   // For example, (a|aa) never matches aa in first-match mode.
-  return GetDFA(kLongestMatch)->PossibleMatchRange(min, max, maxlen);
+  DFA* dfa = GetDFA(kLongestMatch);
+  if (dfa == NULL)
+    return false;
+  return dfa->PossibleMatchRange(min, max, maxlen);
 }
 
 }  // namespace re2
