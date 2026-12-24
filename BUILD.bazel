@@ -303,6 +303,7 @@ cc_test(
     deps = [
         ":testing",
         "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/strings",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],
