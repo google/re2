@@ -129,7 +129,7 @@ try:
 
   setuptools.setup(
       name='google-re2',
-      version='1.1.20251105',
+      version='1.1.20261208',
       description='RE2 Python bindings',
       long_description=long_description,
       long_description_content_type='text/plain',
@@ -145,11 +145,11 @@ try:
           'Intended Audience :: Developers',
           'License :: OSI Approved :: BSD License',
           'Programming Language :: C++',
-          'Programming Language :: Python :: 3.10',
+          'Programming Language :: Python :: 3.11',
       ],
       options=options(),
       cmdclass={'build_ext': BuildExt},
-      python_requires='~=3.10',
+      python_requires='~=3.11',
   )
 except:
   raise

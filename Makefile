@@ -48,8 +48,18 @@ CXX?=g++
 # can override
 CXXFLAGS?=-O3 -g
 LDFLAGS?=
+# RE2 requires C++17 or newer. As with cxx_std_17 in CMakeLists.txt, ask for
+# C++17 only when the compiler's default is older. Abseil's installed headers
+# depend on the C++ standard it was built with, which is usually the compiler's
+# default, so RE2 must not be built with an older one.
+CXX_STD_DEFAULT:=$(shell echo __cplusplus | $(CXX) $(CXXFLAGS) -x c++ -E -P - 2>/dev/null | tail -n 1 | tr -d L)
+ifeq ($(shell test "$(CXX_STD_DEFAULT)" -ge 201703 2>/dev/null && echo yes),yes)
+RE2_CXXSTD=
+else
+RE2_CXXSTD=-std=c++17
+endif
 # required
-RE2_CXXFLAGS?=-std=c++17 -pthread -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -I. $(CCABSL) $(CCICU) $(CCGTEST) $(CCBENCHMARK) $(CCPCRE)
+RE2_CXXFLAGS?=$(RE2_CXXSTD) -pthread -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -I. $(CCABSL) $(CCICU) $(CCGTEST) $(CCBENCHMARK) $(CCPCRE)
 RE2_LDFLAGS?=-pthread $(LDABSL) $(LDICU) $(LDGTEST) $(LDBENCHMARK) $(LDPCRE)
 AR?=ar
 ARFLAGS?=rsc
