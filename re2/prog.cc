@@ -584,8 +584,14 @@ void Prog::Flatten() {
   for (SparseArray<int>::const_iterator i = sorted.end() - 1;
        i != sorted.begin();
        --i) {
-    if (i->index() != start_unanchored() && i->index() != start())
-      MarkDominator(i->index(), &rootmap, &predmap, &predvec, &reachable, &stk);
+    MarkDominator(i->index(), &rootmap, &predmap, &predvec, &reachable, &stk);
+  }
+  // Marking a dominator root can split another root's epsilon-closure and
+  // leave an interior node with predecessors in multiple roots, so also run
+  // MarkDominator on any newly added roots until a fixed point is reached.
+  for (int i = sorted.size(); i < rootmap.size(); ++i) {
+    MarkDominator((rootmap.begin() + i)->index(),
+                  &rootmap, &predmap, &predvec, &reachable, &stk);
   }
 
   // Third pass: Emits "lists". Remaps outs to root-ids.

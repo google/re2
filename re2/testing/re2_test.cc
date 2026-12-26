@@ -1688,6 +1688,33 @@ TEST(RE2, Issue477) {
   ASSERT_EQ(s, "\x61\x63");
 }
 
+TEST(RE2, Issue715) {
+  // Prog::Flatten could reorder branches inside nested nullable loops when
+  // dominator marking stopped after a single pass over initial roots.
+  const struct {
+    const char* pattern;
+    const char* text;
+    const char* expected;
+  } cases[] = {
+      {"x(?:|a+)*", "xa", "x"},
+      {"\\B(?:|-\\B*)*", "-", ""},
+      {"(?:(?:|a)*)+?", "a", ""},
+      {"(?:(?:|a){0,})+", "a", ""},
+      {"()(?:|a+)*", "a", ""},
+      {"A(?:(-*)*?)*", "A-", "A"},
+      {"B(?:(?:|0)*)+?", "B0", "B"},
+  };
+
+  for (const auto& c : cases) {
+    RE2 re(c.pattern);
+    ASSERT_TRUE(re.ok()) << c.pattern << ": " << re.error();
+    absl::string_view m;
+    ASSERT_TRUE(re.Match(c.text, 0, strlen(c.text), RE2::UNANCHORED, &m, 1))
+        << c.pattern << " on " << c.text;
+    EXPECT_EQ(m, c.expected) << c.pattern << " on " << c.text;
+  }
+}
+
 TEST(RE2, InitNULL) {
   // RE2::RE2 accepts NULL. Make sure it keeps doing that.
   RE2 re(NULL);
