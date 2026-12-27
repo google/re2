@@ -38,7 +38,11 @@ x=	(== x?) NOT SUPPORTED vim
 
 Implementation restriction: The counting forms «x{n,m}», «x{n,}», and «x{n}»
 reject forms that create a minimum or maximum repetition count above 1000.
-Unlimited repetitions are not subject to this restriction.
+For nested counting forms, the product of the counts along any path
+must also be at most 1000. Use the maximum count for a bounded range
+and the minimum for an unbounded range. For example, «(x{20}){50}»
+is allowed, but «(x{20}){51}» is not.
+Unlimited repetitions such as «x*» and «x+» do not multiply the count.
 
 Possessive repetitions:
 x*+	zero or more «x», possessive NOT SUPPORTED

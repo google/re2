@@ -49,7 +49,11 @@
 <tr><td></td></tr>
 <tr><td colspan=2>Implementation restriction: The counting forms <code>x{n,m}</code>, <code>x{n,}</code>, and <code>x{n}</code></td></tr>
 <tr><td colspan=2>reject forms that create a minimum or maximum repetition count above 1000.</td></tr>
-<tr><td colspan=2>Unlimited repetitions are not subject to this restriction.</td></tr>
+<tr><td colspan=2>For nested counting forms, the product of the counts along any path</td></tr>
+<tr><td colspan=2>must also be at most 1000. Use the maximum count for a bounded range</td></tr>
+<tr><td colspan=2>and the minimum for an unbounded range. For example, <code>(x{20}){50}</code></td></tr>
+<tr><td colspan=2>is allowed, but <code>(x{20}){51}</code> is not.</td></tr>
+<tr><td colspan=2>Unlimited repetitions such as <code>x*</code> and <code>x+</code> do not multiply the count.</td></tr>
 <tr><td></td></tr>
 <tr><td colspan=2><b>Possessive repetitions:</b></td></tr>
 <tr><td><code><font color=#808080>x*+</font></code></td><td>zero or more <code>x</code>, possessive </td></tr>
