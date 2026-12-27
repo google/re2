@@ -5,7 +5,9 @@
 // Test prog.cc, compile.cc
 
 #include <stddef.h>
+#include <stdint.h>
 
+#include <memory>
 #include <string>
 
 #include "absl/base/macros.h"
@@ -259,6 +261,69 @@ TEST(TestCompile, InsufficientMemory) {
   // and return NULL instead of trying to do anything with NoMatch().
   EXPECT_TRUE(prog == NULL);
   re->Decref();
+}
+
+TEST(TestCompile, InsufficientMemoryAfterFlattening) {
+  // Flattening adds instructions to represent transitions between lists.
+  Regexp* re = Regexp::Parse("a*|b*", Regexp::LikePerl, NULL);
+  ASSERT_TRUE(re != NULL);
+  std::unique_ptr<Prog> baseline(re->CompileToProg(0));
+  ASSERT_TRUE(baseline != NULL);
+  const int64_t mandatory = sizeof(Prog) + baseline->size()*sizeof(Prog::Inst);
+  std::unique_ptr<Prog> too_small(re->CompileToProg(mandatory - 1));
+  std::unique_ptr<Prog> exact(re->CompileToProg(mandatory));
+  re->Decref();
+
+  EXPECT_TRUE(too_small == NULL);
+  ASSERT_TRUE(exact != NULL);
+  EXPECT_EQ(baseline->size(), exact->size());
+  EXPECT_FALSE(exact->CanBitState());
+  EXPECT_EQ(0, exact->dfa_mem());
+}
+
+TEST(TestCompile, InsufficientMemoryForBitState) {
+  Regexp* re = Regexp::Parse("abc", Regexp::LikePerl, NULL);
+  ASSERT_TRUE(re != NULL);
+  std::unique_ptr<Prog> baseline(re->CompileToProg(0));
+  ASSERT_TRUE(baseline != NULL);
+  const int64_t mandatory = sizeof(Prog) + baseline->size()*sizeof(Prog::Inst);
+  const int64_t list_heads = baseline->size()*sizeof(uint16_t);
+  std::unique_ptr<Prog> too_small(re->CompileToProg(mandatory + list_heads - 1));
+  std::unique_ptr<Prog> exact(re->CompileToProg(mandatory + list_heads));
+  re->Decref();
+
+  ASSERT_TRUE(too_small != NULL);
+  EXPECT_FALSE(too_small->CanBitState());
+  EXPECT_TRUE(too_small->can_prefix_accel());
+  EXPECT_EQ(list_heads - 1, too_small->dfa_mem());
+  ASSERT_TRUE(exact != NULL);
+  EXPECT_TRUE(exact->CanBitState());
+  EXPECT_EQ(0, exact->dfa_mem());
+}
+
+TEST(TestCompile, InsufficientMemoryForFoldedPrefix) {
+  Regexp* re = Regexp::Parse("(?i)abc", Regexp::LikePerl, NULL);
+  ASSERT_TRUE(re != NULL);
+  std::unique_ptr<Prog> baseline(re->CompileToProg(0));
+  ASSERT_TRUE(baseline != NULL);
+  EXPECT_TRUE(baseline->can_prefix_accel());
+  EXPECT_EQ(1<<20, baseline->dfa_mem());
+
+  const int64_t with_bit_state =
+      sizeof(Prog) + baseline->size()*(sizeof(Prog::Inst) + sizeof(uint16_t));
+  const int64_t table = 256*sizeof(uint64_t);
+  std::unique_ptr<Prog> too_small(re->CompileToProg(with_bit_state + table - 1));
+  std::unique_ptr<Prog> exact(re->CompileToProg(with_bit_state + table));
+  re->Decref();
+
+  ASSERT_TRUE(too_small != NULL);
+  EXPECT_TRUE(too_small->CanBitState());
+  EXPECT_FALSE(too_small->can_prefix_accel());
+  EXPECT_EQ(table - 1, too_small->dfa_mem());
+  ASSERT_TRUE(exact != NULL);
+  EXPECT_TRUE(exact->CanBitState());
+  EXPECT_TRUE(exact->can_prefix_accel());
+  EXPECT_EQ(0, exact->dfa_mem());
 }
 
 static void Dump(absl::string_view pattern, Regexp::ParseFlags flags,

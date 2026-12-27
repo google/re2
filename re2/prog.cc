@@ -560,10 +560,9 @@ void Prog::ComputeByteMap() {
 // with its successor remapped similarly. As each "list" is produced, its last
 // instruction is marked as such. After all of the "lists" have been produced,
 // a pass over their instructions remaps their successors to bytecode offsets.
-void Prog::Flatten() {
+bool Prog::Flatten(int64_t* budget) {
   if (did_flatten_)
-    return;
-  did_flatten_ = true;
+    return true;
 
   // Scratch structures. It's important that these are reused by functions
   // that we call in loops because they would thrash the heap otherwise.
@@ -604,6 +603,13 @@ void Prog::Flatten() {
     ComputeHints(&flat, flatmap[i->value()], static_cast<int>(flat.size()));
   }
 
+  // The flattened program can contain more instructions than the original.
+  const int64_t flat_size = flat.size();
+  const int64_t inst_bytes = sizeof(Inst);
+  if (flat_size > *budget / inst_bytes)
+    return false;
+  *budget -= flat_size * inst_bytes;
+
   list_count_ = static_cast<int>(flatmap.size());
   for (int i = 0; i < kNumInst; i++)
     inst_count_[i] = 0;
@@ -637,13 +643,15 @@ void Prog::Flatten() {
   }
 
   // Finally, replace the old instructions with the new instructions.
-  size_ = static_cast<int>(flat.size());
+  size_ = static_cast<int>(flat_size);
   inst_ = PODArray<Inst>(size_);
   memmove(inst_.data(), flat.data(), size_*sizeof inst_[0]);
 
   // Populate the list heads for BitState.
   // 512 instructions limits the memory footprint to 1KiB.
-  if (size_ <= 512) {
+  const int64_t list_heads_bytes = size_ * static_cast<int64_t>(sizeof(uint16_t));
+  if (size_ <= 512 && list_heads_bytes <= *budget) {
+    *budget -= list_heads_bytes;
     list_heads_ = PODArray<uint16_t>(size_);
     // 0xFF makes it more obvious if we try to look up a non-head.
     memset(list_heads_.data(), 0xFF, size_*sizeof list_heads_[0]);
@@ -655,6 +663,8 @@ void Prog::Flatten() {
   // for tracking pairs of possibilities that it has already explored.
   const size_t kBitStateBitmapMaxSize = 256*1024;  // max size in bits
   bit_state_text_max_size_ = kBitStateBitmapMaxSize / list_count_ - 1;
+  did_flatten_ = true;
+  return true;
 }
 
 void Prog::MarkSuccessors(SparseArray<int>* rootmap,
@@ -935,6 +945,7 @@ void Prog::ComputeHints(std::vector<Inst>* flat, int begin, int end) {
 // The final state will always be this, which frees up a register for the hot
 // loop and thus avoids the spilling that can occur when building with Clang.
 static const size_t kShiftDFAFinal = 9;
+static const int kShiftDFATableSize = 256;
 
 // This function takes the prefix as std::string (i.e. not const std::string&
 // as normal) because it's going to clobber it, so a temporary is convenient.
@@ -986,7 +997,7 @@ static uint64_t* BuildShiftDFA(std::string prefix) {
   // array of uint6_t; each array value will be multiplied by six in order to
   // avoid having to do so later in the hot loop as well as masking/shifting.
   // Credits for this technique: "Shift-based DFAs" on GitHub by Per Vognsen.
-  uint64_t* dfa = new uint64_t[256]{};
+  uint64_t* dfa = new uint64_t[kShiftDFATableSize]{};
   // Record a transition from each state for each of the bytes of the prefix.
   // Note that all other input bytes go back to the initial state by default.
   for (size_t dcurr = 0; dcurr < size; ++dcurr) {
@@ -1011,14 +1022,19 @@ static uint64_t* BuildShiftDFA(std::string prefix) {
   // This lets the final state "saturate", which will matter for performance:
   // in the hot loop, we check for a match only at the end of each iteration,
   // so we must keep signalling the match until we get around to checking it.
-  for (int b = 0; b < 256; ++b)
+  for (int b = 0; b < kShiftDFATableSize; ++b)
     dfa[b] |= static_cast<uint64_t>(kShiftDFAFinal * 6) << (kShiftDFAFinal * 6);
 
   return dfa;
 }
 
 void Prog::ConfigurePrefixAccel(const std::string& prefix,
-                                bool prefix_foldcase) {
+                               bool prefix_foldcase, int64_t* budget) {
+  const int64_t table_bytes =
+      prefix_foldcase ? kShiftDFATableSize * sizeof(uint64_t) : 0;
+  if (table_bytes > *budget)
+    return;
+  *budget -= table_bytes;
   prefix_foldcase_ = prefix_foldcase;
   prefix_size_ = prefix.size();
   if (prefix_foldcase_) {
