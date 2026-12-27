@@ -258,8 +258,9 @@ class Prog {
     }
   }
 
-  // Configures prefix accel using the analysis performed during compilation.
-  void ConfigurePrefixAccel(const std::string& prefix, bool prefix_foldcase);
+  // Configures prefix accel if its table fits and debits the retained bytes.
+  void ConfigurePrefixAccel(const std::string& prefix, bool prefix_foldcase,
+                            int64_t* budget);
 
   // An implementation of prefix accel that uses prefix_dfa_ to perform
   // case-insensitive search.
@@ -396,7 +397,8 @@ class Prog {
 
   // Flattens the Prog from "tree" form to "list" form. This is an in-place
   // operation in the sense that the old instructions are lost.
-  void Flatten();
+  // Debits the retained arrays. Returns false if the instructions don't fit.
+  bool Flatten(int64_t* budget);
 
   // Walks the Prog; the "successor roots" or predecessors of the reachable
   // instructions are marked in rootmap or predmap/predvec, respectively.

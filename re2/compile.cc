@@ -1082,13 +1082,14 @@ void Compiler::Setup(Regexp::ParseFlags flags, int64_t max_mem,
   if (flags & Regexp::Latin1)
     encoding_ = kEncodingLatin1;
   max_mem_ = max_mem;
+  const int64_t prog_bytes = sizeof(Prog);
   if (max_mem <= 0) {
     max_ninst_ = 100000;  // more than enough
-  } else if (static_cast<size_t>(max_mem) <= sizeof(Prog)) {
+  } else if (max_mem <= prog_bytes) {
     // No room for anything.
     max_ninst_ = 0;
   } else {
-    int64_t m = (max_mem - sizeof(Prog)) / sizeof(Prog::Inst);
+    int64_t m = (max_mem - prog_bytes) / sizeof(Prog::Inst);
     // Limit instruction count so that inst->id() fits nicely in an int.
     // SparseArray also assumes that the indices (inst->id()) are ints.
     // The call to WalkExponential uses 2*max_ninst_ below,
@@ -1173,29 +1174,22 @@ Prog* Compiler::Finish(Regexp* re) {
   prog_->inst_ = std::move(inst_);
   prog_->size_ = ninst_;
 
+  const int64_t prog_bytes = sizeof(Prog);
+  int64_t remaining = max_mem_ <= 0 ? INT64_MAX : max_mem_ - prog_bytes;
   prog_->Optimize();
-  prog_->Flatten();
+  if (!prog_->Flatten(&remaining))
+    return NULL;
   prog_->ComputeByteMap();
 
   if (!prog_->reversed()) {
     std::string prefix;
     bool prefix_foldcase;
     if (re->RequiredPrefixForAccel(&prefix, &prefix_foldcase))
-      prog_->ConfigurePrefixAccel(prefix, prefix_foldcase);
+      prog_->ConfigurePrefixAccel(prefix, prefix_foldcase, &remaining);
   }
 
-  // Record remaining memory for DFA.
-  if (max_mem_ <= 0) {
-    prog_->set_dfa_mem(1<<20);
-  } else {
-    int64_t m = max_mem_ - sizeof(Prog);
-    m -= prog_->size_*sizeof(Prog::Inst);  // account for inst_
-    if (prog_->CanBitState())
-      m -= prog_->size_*sizeof(uint16_t);  // account for list_heads_
-    if (m < 0)
-      m = 0;
-    prog_->set_dfa_mem(m);
-  }
+  // Share the remaining budget between OnePass and DFA.
+  prog_->set_dfa_mem(max_mem_ <= 0 ? 1<<20 : remaining);
 
   Prog* p = prog_;
   prog_ = NULL;
