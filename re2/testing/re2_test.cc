@@ -490,9 +490,9 @@ TEST(ProgramFanout, BigProgram) {
 
   std::vector<int> histogram;
 
-  // 3 is the largest non-empty bucket and has 2 element.
+  // 3 is the largest non-empty bucket and has 1 element.
   ASSERT_EQ(3, re1.ProgramFanout(&histogram));
-  ASSERT_EQ(2, histogram[3]);
+  ASSERT_EQ(1, histogram[3]);
 
   // 6 is the largest non-empty bucket and has 11 elements.
   ASSERT_EQ(6, re10.ProgramFanout(&histogram));
@@ -506,9 +506,9 @@ TEST(ProgramFanout, BigProgram) {
   ASSERT_EQ(13, re1000.ProgramFanout(&histogram));
   ASSERT_EQ(1001, histogram[13]);
 
-  // 2 is the largest non-empty bucket and has 2 element.
+  // 2 is the largest non-empty bucket and has 1 element.
   ASSERT_EQ(2, re1.ReverseProgramFanout(&histogram));
-  ASSERT_EQ(2, histogram[2]);
+  ASSERT_EQ(1, histogram[2]);
 
   // 5 is the largest non-empty bucket and has 11 elements.
   ASSERT_EQ(5, re10.ReverseProgramFanout(&histogram));

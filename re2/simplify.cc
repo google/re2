@@ -527,6 +527,23 @@ Regexp* SimplifyWalker::PostVisit(Regexp* re,
       if (newsub->op() == kRegexpEmptyMatch)
         return newsub;
 
+      // Squash *+, *?, +*, +?, ?* and ?+ to * if flags are constant.
+      // Also do this here, not only during parsing, so that counted
+      // repeats (e.g. {1,}?) that become +? during simplification
+      // capture the same way as the equivalent spelling.
+      if (re->op() != newsub->op() &&
+          (newsub->op() == kRegexpStar ||
+           newsub->op() == kRegexpPlus ||
+           newsub->op() == kRegexpQuest) &&
+          re->parse_flags() == newsub->parse_flags()) {
+        Regexp* nre = new Regexp(kRegexpStar, re->parse_flags());
+        nre->AllocSub(1);
+        nre->sub()[0] = newsub->sub()[0]->Incref();
+        nre->simple_ = true;
+        newsub->Decref();
+        return nre;
+      }
+
       // These are simple as long as the subpiece is simple.
       if (newsub == re->sub()[0]) {
         newsub->Decref();
