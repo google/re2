@@ -56,6 +56,35 @@ TEST(FilteredRE2Test, SmallOrTest) {
   EXPECT_EQ(id, v.matches[0]);
 }
 
+TEST(FilteredRE2Test, AddAfterCompileTest) {
+  FilterTestVars v;
+  int id;
+
+  EXPECT_EQ(RE2::NoError, v.f.Add("foobar", v.opts, &id));
+  EXPECT_EQ(0, id);
+  v.f.Compile(&v.atoms);
+
+  // Adding after Compile must fail closed: the prefilter tree cannot
+  // include the new pattern, so accepting it would silently make it
+  // unmatchable through FirstMatch/AllMatches/AllPotentials.
+  EXPECT_EQ(RE2::ErrorInternal, v.f.Add("barbaz", v.opts, &id));
+  EXPECT_EQ(-1, id);
+  EXPECT_EQ(1, v.f.NumRegexps());
+  EXPECT_EQ(-1, v.f.SlowFirstMatch("barbaz"));
+}
+
+TEST(FilteredRE2Test, AddAfterEmptyCompileTest) {
+  FilterTestVars v;
+  int id;
+
+  // Compiling an empty FilteredRE2 is a no-op, so Add must still work.
+  v.f.Compile(&v.atoms);
+  EXPECT_EQ(RE2::NoError, v.f.Add("foobar", v.opts, &id));
+  EXPECT_EQ(0, id);
+  v.f.Compile(&v.atoms);
+  EXPECT_EQ(0, v.f.SlowFirstMatch("foobar"));
+}
+
 TEST(FilteredRE2Test, SmallLatinTest) {
   FilterTestVars v;
   int id;
