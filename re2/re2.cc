@@ -552,8 +552,15 @@ bool RE2::Extract(absl::string_view text,
   if (!re.Match(text, 0, text.size(), UNANCHORED, vec, nvec))
     return false;
 
-  out->clear();
-  return re.Rewrite(out, rewrite, vec, nvec);
+  // Rewrite into a temporary: rewrite and the submatches in vec can point
+  // into *out, so writing to *out before Rewrite() has consumed them would
+  // read freed memory. It also leaves *out alone when Rewrite() fails.
+  std::string tmp;
+  if (!re.Rewrite(&tmp, rewrite, vec, nvec))
+    return false;
+
+  *out = std::move(tmp);
+  return true;
 }
 
 std::string RE2::QuoteMeta(absl::string_view unquoted) {

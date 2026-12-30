@@ -229,6 +229,21 @@ TEST(RE2, Extract) {
   ASSERT_EQ(s, "'foo'");
 }
 
+TEST(RE2, ExtractAliasingOut) {
+  // check that rewrite can point into *out
+  std::string s(1000, 'p');
+  s += "\\1\\1";
+  absl::string_view rewrite(s.data() + 1000, 4);
+  ASSERT_TRUE(RE2::Extract(std::string(10000, 'a'), "(a+)", rewrite, &s));
+  ASSERT_EQ(s, std::string(20000, 'a'));
+
+  // check that a bad rewrite string doesn't overwrite
+  RE2 re("f(o+)", RE2::Quiet);
+  s = "unchanged";
+  ASSERT_FALSE(RE2::Extract("foo", re, "\\", &s));
+  ASSERT_EQ(s, "unchanged");
+}
+
 TEST(RE2, MaxSubmatchTooLarge) {
   std::string s;
   ASSERT_FALSE(RE2::Extract("foo", "f(o+)", "\\1\\2", &s));
