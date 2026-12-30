@@ -50,6 +50,17 @@ FilteredRE2& FilteredRE2::operator=(FilteredRE2&& other) {
 
 RE2::ErrorCode FilteredRE2::Add(absl::string_view pattern,
                                 const RE2::Options& options, int* id) {
+  if (compiled_) {
+    // The prefilter tree was already built from the patterns added so
+    // far, so a pattern added now would never be returned by
+    // FirstMatch/AllMatches/AllPotentials. Fail closed instead of
+    // reporting success for a pattern that cannot match, consistent
+    // with RE2::Set::Add() and PrefilterTree::Add().
+    ABSL_LOG(ERROR) << "Add called after Compile.";
+    *id = -1;
+    return RE2::ErrorInternal;
+  }
+
   RE2* re = new RE2(pattern, options);
   RE2::ErrorCode code = re->error_code();
 
