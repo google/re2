@@ -90,7 +90,8 @@ class FilteredRE2 {
   int NumRegexps() const { return static_cast<int>(re2_vec_.size()); }
 
   // Get the individual RE2 objects.
-  const RE2& GetRE2(int regexpid) const { return *re2_vec_[regexpid]; }
+  // Requires 0 <= regexpid < NumRegexps().
+  const RE2& GetRE2(int regexpid) const;
 
  private:
   // Print prefilter.

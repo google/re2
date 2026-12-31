@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/strings/string_view.h"
 #include "re2/prefilter.h"
@@ -129,6 +130,12 @@ void FilteredRE2::AllPotentials(const std::vector<int>& atoms,
 void FilteredRE2::RegexpsGivenStrings(const std::vector<int>& matched_atoms,
                                       std::vector<int>* passed_regexps) {
   prefilter_tree_->RegexpsGivenStrings(matched_atoms, passed_regexps);
+}
+
+const RE2& FilteredRE2::GetRE2(int regexpid) const {
+  ABSL_CHECK_GE(regexpid, 0);
+  ABSL_CHECK_LT(static_cast<size_t>(regexpid), re2_vec_.size());
+  return *re2_vec_[regexpid];
 }
 
 void FilteredRE2::PrintPrefilter(int regexpid) {
