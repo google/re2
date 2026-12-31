@@ -340,4 +340,31 @@ TEST(FilteredRE2Test, MoveSemantics) {
   EXPECT_EQ(size_t{0}, v1.matches.size());
 }
 
+TEST(FilteredRE2Test, GetRE2BoundsCheck) {
+  FilterTestVars v;
+#if GTEST_HAS_DEATH_TEST
+  EXPECT_DEATH(v.f.GetRE2(-1), "Check failed: regexpid >= 0");
+  EXPECT_DEATH(v.f.GetRE2(0), "Check failed:.*re2_vec_\\.size\\(\\)");
+#endif
+
+  int id0 = -1;
+  int id1 = -1;
+  ASSERT_EQ(RE2::NoError, v.f.Add("abc", v.opts, &id0));
+  ASSERT_EQ(RE2::NoError, v.f.Add("xyz", v.opts, &id1));
+  EXPECT_EQ("abc", v.f.GetRE2(id0).pattern());
+  EXPECT_EQ("xyz", v.f.GetRE2(id1).pattern());
+
+#if GTEST_HAS_DEATH_TEST
+  EXPECT_DEATH(v.f.GetRE2(-1), "Check failed: regexpid >= 0");
+  EXPECT_DEATH(v.f.GetRE2(2), "Check failed:.*re2_vec_\\.size\\(\\)");
+#endif
+
+  FilteredRE2 moved(std::move(v.f));
+  EXPECT_EQ("abc", moved.GetRE2(id0).pattern());
+  EXPECT_EQ("xyz", moved.GetRE2(id1).pattern());
+#if GTEST_HAS_DEATH_TEST
+  EXPECT_DEATH(v.f.GetRE2(0), "Check failed:.*re2_vec_\\.size\\(\\)");
+#endif
+}
+
 }  //  namespace re2
