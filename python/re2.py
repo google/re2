@@ -131,7 +131,7 @@ _NULL_SPAN = (-1, -1)
 
 class _Regexp(object):
 
-  __slots__ = ('_pattern', '_regexp')
+  __slots__ = ('_pattern', '_regexp', '_closing_order')
 
   @classmethod
   @functools.lru_cache(typed=True)
@@ -142,6 +142,7 @@ class _Regexp(object):
     return cls(pattern, options)
 
   def __init__(self, pattern, options):
+    self._closing_order = None
     self._pattern = pattern
     if isinstance(self._pattern, str):
       if options.encoding == Options.Encoding.LATIN1:
@@ -162,6 +163,7 @@ class _Regexp(object):
     pattern, options = state
     values = tuple(options[name] for name in Options.NAMES)
     other = _Regexp._make(pattern, values)
+    self._closing_order = None
     self._pattern = other._pattern
     self._regexp = other._regexp
 
@@ -329,11 +331,127 @@ class _Regexp(object):
   def reverseprogramfanout(self):
     return self._regexp.ReverseProgramFanout()
 
+  @property
+  def _group_closing_order(self):
+    """Capturing group indices in the order their parentheses close.
+
+    Match.lastindex is the last group to close, which cannot be
+    recovered from spans alone when an empty trailing group ends
+    where the previous group ends: "(a)(b*)" on "a" and "((a)(b*))"
+    on "a" have the same spans up to nesting, but different
+    lastindex values (2 and 1).  The closing order in the pattern
+    breaks that tie.  Returns None if the pattern cannot be scanned
+    confidently (for example POSIX syntax), in which case callers
+    fall back to the previous span-only heuristic.
+    """
+    if self._closing_order is not None:
+      return self._closing_order or None
+    order = _scan_closing_order(self._pattern, self.groups)
+    self._closing_order = order or []
+    return order
+
   def possiblematchrange(self, maxlen):
     ok, min, max = self._regexp.PossibleMatchRange(maxlen)
     if not ok:
       raise error('failed to compute match range')
     return min, max
+
+
+def _scan_closing_order(pattern, num_groups):
+  """Return capturing groups in closing-parenthesis order, or None.
+
+  This is a deliberately small scanner, not a full RE2 parser: it
+  only tracks parentheses, honouring escapes, \\Q...\\E literals,
+  character classes (including POSIX classes inside them), named
+  captures, non-capturing groups and flag groups.  If anything does
+  not add up -- unbalanced parentheses or a group count that differs
+  from RE2's own count -- it returns None and the caller falls back
+  to the span-only heuristic.
+  """
+  if isinstance(pattern, str):
+    pattern = _encode(pattern)
+  stack = []  # group index, or None for a non-capturing group
+  order = []
+  next_group = 1
+  i = 0
+  n = len(pattern)
+  while i < n:
+    c = pattern[i:i + 1]
+    if c == b'\\':
+      if pattern[i + 1:i + 2] == b'Q':
+        end = pattern.find(b'\\E', i + 2)
+        i = n if end == -1 else end + 2
+      else:
+        i += 2
+    elif c == b'[':
+      i += 1
+      if pattern[i:i + 1] == b'^':
+        i += 1
+      if pattern[i:i + 1] == b']':
+        i += 1
+      while i < n and pattern[i:i + 1] != b']':
+        if pattern[i:i + 1] == b'\\':
+          if pattern[i + 1:i + 2] == b'Q':
+            end = pattern.find(b'\\E', i + 2)
+            i = n if end == -1 else end + 2
+          else:
+            i += 2
+        elif pattern[i:i + 2] == b'[:':
+          end = pattern.find(b':]', i + 2)
+          if end == -1:
+            return None
+          i = end + 2
+        else:
+          i += 1
+      if i >= n:
+        return None
+      i += 1  # closing ]
+    elif c == b'(':
+      if pattern[i + 1:i + 2] != b'?':
+        stack.append(next_group)
+        next_group += 1
+        i += 1
+      elif pattern[i + 2:i + 3] == b':':
+        stack.append(None)
+        i += 3
+      elif pattern[i + 2:i + 4] == b'P<':
+        end = pattern.find(b'>', i + 4)
+        if end == -1:
+          return None
+        stack.append(next_group)
+        next_group += 1
+        i = end + 1
+      elif pattern[i + 2:i + 3] == b'<':
+        end = pattern.find(b'>', i + 3)
+        if end == -1:
+          return None
+        stack.append(next_group)
+        next_group += 1
+        i = end + 1
+      else:
+        # (?flags) or (?flags:...) -- the only other forms RE2 accepts.
+        j = i + 2
+        while j < n and pattern[j:j + 1] in b'imsU-':
+          j += 1
+        if pattern[j:j + 1] == b')':
+          i = j + 1
+        elif pattern[j:j + 1] == b':':
+          stack.append(None)
+          i = j + 1
+        else:
+          return None
+    elif c == b')':
+      if not stack:
+        return None
+      group = stack.pop()
+      if group is not None:
+        order.append(group)
+      i += 1
+    else:
+      i += 1
+  if stack or next_group - 1 != num_groups or len(order) != num_groups:
+    return None
+  return order
 
 
 class _Match(object):
@@ -475,16 +593,25 @@ class _Match(object):
   @property
   def lastindex(self):
     max_end = -1
-    max_group = None
-    # We look for the rightmost right parenthesis by keeping the first group
-    # that ends at max_end because that is the leftmost/outermost group when
-    # there are nested groups!
     for group in range(1, self._regexp.groups + 1):
-      end = self._spans[group][1]
-      if max_end < end:
-        max_end = end
-        max_group = group
-    return max_group
+      max_end = max(max_end, self._spans[group][1])
+    if max_end == -1:
+      return None
+    candidates = [group for group in range(1, self._regexp.groups + 1)
+                  if self._spans[group][1] == max_end]
+    if len(candidates) == 1:
+      return candidates[0]
+    # Several groups end at the same position (for example an empty
+    # trailing group).  The last one to close wins, which is a
+    # property of the pattern, not of the spans: in "(a)(b*)" the
+    # empty group closes last, in "((a)(b*))" the outer group does.
+    order = self._regexp._group_closing_order
+    if order is None:
+      # Fall back to keeping the first group that ends at max_end,
+      # the leftmost/outermost group when there are nested groups.
+      return candidates[0]
+    closing = {group: index for index, group in enumerate(order)}
+    return max(candidates, key=closing.__getitem__)
 
   @property
   def lastgroup(self):

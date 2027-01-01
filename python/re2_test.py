@@ -416,6 +416,15 @@ class ReMatchTest(parameterized.TestCase):
       (u'((a)(b))((c)(d))', u'foo bar qux', None, None),
       (u'(?P<one>(a)(b))((c)(d))', u'foo abcd qux', 4, None),
       (u'(?P<one>(a)(b))(?P<four>(c)(d))', u'foo abcd qux', 4, 'four'),
+      # An empty trailing group closes after the previous group even
+      # though both end at the same position.
+      (u'(a)(b*)', u'a', 2, None),
+      (u'(?P<one>a)(?P<two>b*)', u'a', 2, 'two'),
+      (u'(a)((b*))', u'a', 2, None),
+      # ...but an outer group still closes after the groups inside it.
+      (u'((a)(b*))', u'a', 1, None),
+      (u'((a)b)', u'ab', 1, None),
+      (u'(a*)', u'', 1, None),
   )
   def test_lastindex_lastgroup(self, pattern, text, expected_lastindex,
                                expected_lastgroup):
