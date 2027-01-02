@@ -411,6 +411,36 @@ TEST(TestParse, Nested) {
   TestParse(nested_tests, ABSL_ARRAYSIZE(nested_tests), Regexp::PerlX, "nested");
 }
 
+// Deeply right-nested non-capturing groups must parse in linear
+// time: flattening/merging the inner result at every level used to
+// make parsing quadratic in the pattern size (a 160KB pattern of
+// this shape took seconds). The size here is large enough that a
+// regression would be obvious, while the fixed parser handles it
+// in milliseconds. Also check that the result round-trips.
+TEST(TestParse, DeeplyNestedNonCapturing) {
+  const int n = 32000;
+  std::string pattern;
+  pattern.reserve(5 * n + 1);
+  for (int i = 0; i < n; i++)
+    pattern += "(?:a";
+  pattern += "b";
+  pattern.append(n, ')');
+
+  RegexpStatus status;
+  Regexp* re = Regexp::Parse(pattern, Regexp::PerlX, &status);
+  ASSERT_TRUE(re != NULL) << status.Text();
+  // The nested groups collapse to the flat literal string.
+  std::string expected(n, 'a');
+  expected += "b";
+  std::string round_trip = re->ToString();
+  EXPECT_EQ(expected, round_trip);
+  Regexp* nre = Regexp::Parse(round_trip, Regexp::PerlX, &status);
+  ASSERT_TRUE(nre != NULL) << status.Text();
+  EXPECT_EQ(round_trip, nre->ToString());
+  nre->Decref();
+  re->Decref();
+}
+
 // Invalid regular expressions
 const char* badtests[] = {
   "(",

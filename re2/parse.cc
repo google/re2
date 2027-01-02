@@ -46,6 +46,18 @@ namespace re2 {
 // Controls the maximum repeat count permitted by the parser.
 static int maximum_repeat_count = 1000;
 
+// Bounds on the work DoCollapse and MaybeConcatString may do when
+// flattening or merging a child produced by an inner group. Without
+// a bound, right-nested non-capturing groups such as
+// (?:a(?:a(?:a...b))) make both operations copy the inner result at
+// every nesting level, so parsing takes quadratic time in the size
+// of the pattern even though the resulting program is linear.
+// Leaving larger children unflattened/unmerged keeps parsing
+// linear; the nested concat/alternate nodes are handled by the
+// usual simplification and compilation walks.
+static const int kMaxFlattenSub = 32;
+static const int kMaxMergeRunes = 32;
+
 void Regexp::FUZZING_ONLY_set_maximum_repeat_count(int i) {
   maximum_repeat_count = i;
 }
@@ -1240,7 +1252,7 @@ void Regexp::ParseState::DoCollapse(RegexpOp op) {
   Regexp* sub;
   for (sub = stacktop_; sub != NULL && !IsMarker(sub->op()); sub = next) {
     next = sub->down_;
-    if (sub->op_ == op)
+    if (sub->op_ == op && sub->nsub_ <= kMaxFlattenSub)
       n += sub->nsub_;
     else
       n++;
@@ -1257,7 +1269,7 @@ void Regexp::ParseState::DoCollapse(RegexpOp op) {
   int i = n;
   for (sub = stacktop_; sub != NULL && !IsMarker(sub->op()); sub = next) {
     next = sub->down_;
-    if (sub->op_ == op) {
+    if (sub->op_ == op && sub->nsub_ <= kMaxFlattenSub) {
       Regexp** sub_subs = sub->sub();
       for (int k = sub->nsub_ - 1; k >= 0; k--)
         subs[--i] = sub_subs[k]->Incref();
@@ -1317,6 +1329,17 @@ bool Regexp::ParseState::MaybeConcatString(int r, ParseFlags flags) {
   if (re2->op_ != kRegexpLiteral && re2->op_ != kRegexpLiteralString)
     return false;
   if ((re1->parse_flags_ & FoldCase) != (re2->parse_flags_ & FoldCase))
+    return false;
+
+  // Merging copies every rune of re1 into re2. If re1 is a large
+  // literal string and re2 is much smaller, right-nested groups
+  // repeat that copy at every level (quadratic time). Leave both
+  // on the stack instead; DoCollapse will build a concat node.
+  // Merging a smaller string into a larger one is amortized by
+  // the doubling in AddRuneToString, so it stays allowed.
+  if (re1->op_ == kRegexpLiteralString &&
+      re1->nrunes_ > kMaxMergeRunes &&
+      re1->nrunes_ > (re2->op_ == kRegexpLiteralString ? re2->nrunes_ : 1))
     return false;
 
   if (re2->op_ == kRegexpLiteral) {
