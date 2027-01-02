@@ -238,6 +238,75 @@ TEST(RE2, MaxSubmatchTooLarge) {
   ASSERT_FALSE(RE2::GlobalReplace(&s, "f(o+)", "\\1\\2"));
 }
 
+// Many capturing groups: submatches must stay exact when the NFA
+// tracks hundreds of capture slots (and rewrites them repeatedly).
+TEST(RE2, ManyCapturingGroups) {
+  const int kGroups = 200;
+  std::string text(kGroups, 'a');
+  std::vector<absl::string_view> match(kGroups + 1);
+
+  // Deterministic: group i+1 is the i-th 'a'.
+  std::string pattern;
+  for (int i = 0; i < kGroups; i++)
+    pattern += "(a)";
+  RE2 re(pattern);
+  ASSERT_TRUE(re.ok()) << re.error();
+  ASSERT_TRUE(re.Match(text, 0, text.size(), RE2::ANCHOR_BOTH,
+                       match.data(), match.size()));
+  EXPECT_EQ(match[0], text);
+  for (int i = 0; i < kGroups; i++) {
+    EXPECT_EQ(match[i + 1].data(), text.data() + i);
+    EXPECT_EQ(match[i + 1], "a");
+  }
+
+  // Greedy split: the first group takes everything, the rest are
+  // empty (but participating) at the end of the text.
+  pattern.clear();
+  for (int i = 0; i < kGroups; i++)
+    pattern += "(a*)";
+  RE2 greedy(pattern);
+  ASSERT_TRUE(greedy.ok()) << greedy.error();
+  ASSERT_TRUE(greedy.Match(text, 0, text.size(), RE2::ANCHOR_BOTH,
+                           match.data(), match.size()));
+  EXPECT_EQ(match[1], text);
+  for (int i = 1; i < kGroups; i++) {
+    EXPECT_EQ(match[i + 1].data(), text.data() + text.size());
+    EXPECT_TRUE(match[i + 1].empty());
+  }
+
+  // Alternating participating and non-participating groups:
+  // (a)? matches, (b)? does not and must report a null submatch.
+  pattern.clear();
+  for (int i = 0; i < kGroups / 2; i++)
+    pattern += "(a)?(b)?";
+  RE2 optional(pattern);
+  ASSERT_TRUE(optional.ok()) << optional.error();
+  std::string half(kGroups / 2, 'a');
+  ASSERT_TRUE(optional.Match(half, 0, half.size(), RE2::ANCHOR_BOTH,
+                             match.data(), kGroups + 1));
+  for (int i = 0; i < kGroups / 2; i++) {
+    EXPECT_EQ(match[2 * i + 1].data(), half.data() + i);
+    EXPECT_EQ(match[2 * i + 1], "a");
+    EXPECT_TRUE(match[2 * i + 2].data() == NULL);
+  }
+
+  // Repeatedly rewriting the same groups over a long text must
+  // report the last iteration, not stale capture state.
+  RE2 repeated("((a)(b))*");
+  ASSERT_TRUE(repeated.ok()) << repeated.error();
+  std::string long_text;
+  for (int i = 0; i < 50000; i++)
+    long_text += "ab";
+  absl::string_view groups[4];
+  ASSERT_TRUE(repeated.Match(long_text, 0, long_text.size(),
+                             RE2::ANCHOR_BOTH, groups, 4));
+  EXPECT_EQ(groups[0], long_text);
+  EXPECT_EQ(groups[1].data(), long_text.data() + long_text.size() - 2);
+  EXPECT_EQ(groups[1], "ab");
+  EXPECT_EQ(groups[2], "a");
+  EXPECT_EQ(groups[3], "b");
+}
+
 TEST(RE2, Consume) {
   RE2 r("\\s*(\\w+)");    // matches a word, possibly proceeded by whitespace
   std::string word;
