@@ -1573,6 +1573,12 @@ static bool ParseEscape(absl::string_view* s, Rune* rp,
         }
         if (c != '}' || nhex == 0)
           goto BadEscape;
+        if (code >= 0xD800 && code <= 0xDFFF) {
+          // Surrogate code points are not valid UTF-8 (RFC 3629).
+          status->set_code(kRegexpBadUTF8);
+          status->set_error_arg(absl::string_view());
+          return false;
+        }
         *rp = code;
         return true;
       }

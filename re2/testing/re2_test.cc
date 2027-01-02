@@ -1320,6 +1320,14 @@ static struct ErrorTest {
   { "zz\\p{\377}", RE2::ErrorBadUTF8, "" },
   { "zz\\x{00\377}", RE2::ErrorBadUTF8, "" },
   { "zz(?P<name\377>abc)", RE2::ErrorBadUTF8, "" },
+
+  // UTF-16 surrogate code points are not valid UTF-8.
+  { "\xed\xa0\x80", RE2::ErrorBadUTF8, "" },
+  { "\xed\xbf\xbf", RE2::ErrorBadUTF8, "" },
+  { "a\xed\xa0\x80z", RE2::ErrorBadUTF8, "" },
+  { "\\x{D800}", RE2::ErrorBadUTF8, "" },
+  { "\\x{DFFF}", RE2::ErrorBadUTF8, "" },
+  { "[\\x{D800}]", RE2::ErrorBadUTF8, "" },
 };
 TEST(RE2, ErrorCodeAndArg) {
   for (size_t i = 0; i < ABSL_ARRAYSIZE(error_tests); i++) {
@@ -1328,6 +1336,20 @@ TEST(RE2, ErrorCodeAndArg) {
     EXPECT_EQ(re.error_code(), error_tests[i].error_code) << re.error();
     EXPECT_EQ(re.error_arg(), error_tests[i].error_arg) << re.error();
   }
+}
+
+TEST(RE2, NonSurrogateCodePoints) {
+  // Code points adjacent to the surrogate range remain valid.
+  RE2 low("\xed\x9f\xbf", RE2::Quiet);   // U+D7FF
+  RE2 high("\xee\x80\x80", RE2::Quiet);  // U+E000
+  RE2 max("\\x{10FFFF}", RE2::Quiet);
+  EXPECT_TRUE(low.ok()) << low.error();
+  EXPECT_TRUE(high.ok()) << high.error();
+  EXPECT_TRUE(max.ok()) << max.error();
+  RE2 escaped_low("\\x{D7FF}", RE2::Quiet);
+  RE2 escaped_high("\\x{E000}", RE2::Quiet);
+  EXPECT_TRUE(escaped_low.ok()) << escaped_low.error();
+  EXPECT_TRUE(escaped_high.ok()) << escaped_high.error();
 }
 
 // Check that "never match \n" mode never matches \n.

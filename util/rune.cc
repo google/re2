@@ -89,7 +89,8 @@ chartorune(Rune *rune, const char *str)
 		goto bad;
 	if(c < T4) {
 		l = ((((c << Bitx) | c1) << Bitx) | c2) & Rune3;
-		if(l <= Rune2)
+		/* Surrogate code points are not valid UTF-8 (RFC 3629). */
+		if(l <= Rune2 || (l >= 0xD800 && l <= 0xDFFF))
 			goto bad;
 		*rune = l;
 		return 3;
