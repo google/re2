@@ -66,12 +66,32 @@ class NFA {
               bool longest, absl::string_view* submatch, int nsubmatch);
 
  private:
+  // Persistent capture state: an immutable singly-linked list of
+  // capture writes, newest first.  Forking a thread shares the list
+  // (O(1)); recording a capture prepends one node (O(1)) instead of
+  // copying the whole 2*nsubmatch array.  The flat array is rebuilt
+  // only once, when the final match is reported (or for debugging).
+  // Nodes are reference counted and recycled through a free list,
+  // so live memory tracks live threads, not total writes.
+  struct CaptureNode {
+    union {
+      CaptureNode* parent;
+      CaptureNode* next_free;  // when on free list
+    };
+    const char* pos;
+    int slot;
+    int ref;
+    int depth;  // length of the chain ending at this node
+  };
+
   struct Thread {
     union {
       int ref;
       Thread* next;  // when on free list
     };
-    const char** capture;
+    CaptureNode* capture;  // persistent capture list (owned ref)
+    const char* capture0;  // capture[0], cached for longest compares
+    const char* capture1;  // capture[1], cached likewise
   };
 
   // State for explicit stack in AddToThreadq.
@@ -89,6 +109,33 @@ class NFA {
   inline Thread* Incref(Thread* t);
   inline void Decref(Thread* t);
 
+  inline CaptureNode* AllocCaptureNode(CaptureNode* parent, int slot,
+                                       const char* pos);
+  inline void IncrefCapture(CaptureNode* n) {
+    if (n != NULL)
+      n->ref++;
+  }
+  inline void DecrefCapture(CaptureNode* n);
+
+  // Saves t's capture state as the best match so far, with
+  // capture[1] overridden by end.  O(1): keeps the list, no copy.
+  void SaveMatch(Thread* t, const char* end);
+
+  // Compacts t's capture list if it has grown much longer than
+  // ncapture_: only the newest write per slot matters, so a long
+  // chain (e.g. (a)* over a long text, rewriting the same slots)
+  // would otherwise retain O(text) dead history.  Flattening
+  // costs O(depth + ncapture_) and happens at most once per
+  // O(ncapture_) writes along a thread lineage, so capture
+  // writes stay amortized O(1) and live nodes per thread stay
+  // O(ncapture_), as with the old flat arrays.
+  void MaybeFlatten(Thread* t);
+
+  // Rebuilds the flat capture array for a persistent list.
+  // dst must hold ncapture_ entries; slots never written are NULL.
+  void MaterializeCapture(const char** dst, CaptureNode* n,
+                          const char* capture0, const char* capture1);
+
   // Follows all empty arrows from id0 and enqueues all the states reached.
   // Enqueues only the ByteRange instructions that match byte c.
   // context is used (with p) for evaluating empty-width specials.
@@ -97,7 +144,7 @@ class NFA {
                     const char* p, Thread* t0);
 
   // Run runq on byte c, appending new states to nextq.
-  // Updates matched_ and match_ as new, better matches are found.
+  // Updates matched_ and match_node_ as new, better matches are found.
   // context is used (with p) for evaluating empty-width specials.
   // p is the position of byte c in the input string for AddToThreadq;
   // p-1 will be used when processing Match instructions.
@@ -107,11 +154,7 @@ class NFA {
            const char* p);
 
   // Returns text version of capture information, for debugging.
-  std::string FormatCapture(const char** capture);
-
-  void CopyCapture(const char** dst, const char** src) {
-    memmove(dst, src, ncapture_*sizeof src[0]);
-  }
+  std::string FormatCapture(Thread* t);
 
   Prog* prog_;                // underlying program
   int start_;                 // start instruction in program
@@ -124,8 +167,15 @@ class NFA {
   PODArray<AddState> stack_;  // pre-allocated for AddToThreadq
   std::deque<Thread> arena_;  // thread arena
   Thread* freelist_;          // thread freelist
-  const char** match_;        // best match so far
-  bool matched_;              // any match so far?
+  std::deque<CaptureNode> capture_arena_;  // capture node arena
+  CaptureNode* capture_freelist_;  // capture node freelist
+  CaptureNode* match_node_;  // best match capture list (owned ref)
+  const char* match0_;       // best match capture[0]
+  const char* match1_;       // best match capture[1]
+  bool matched_;             // any match so far?
+  // Scratch space for MaterializeCapture(), sized in Search().
+  PODArray<const char*> capture_scratch_;
+  PODArray<char> capture_seen_;
 
   NFA(const NFA&) = delete;
   NFA& operator=(const NFA&) = delete;
@@ -147,14 +197,15 @@ NFA::NFA(Prog* prog) {
                prog_->inst_count(kInstNop) + 1;  // + 1 for start inst
   stack_ = PODArray<AddState>(nstack);
   freelist_ = NULL;
-  match_ = NULL;
+  capture_freelist_ = NULL;
+  match_node_ = NULL;
+  match0_ = NULL;
+  match1_ = NULL;
   matched_ = false;
 }
 
 NFA::~NFA() {
-  delete[] match_;
-  for (const Thread& t : arena_)
-    delete[] t.capture;
+  // Threads and capture nodes live in arenas; nothing else to free.
 }
 
 NFA::Thread* NFA::AllocThread() {
@@ -169,8 +220,85 @@ NFA::Thread* NFA::AllocThread() {
   arena_.emplace_back();
   t = &arena_.back();
   t->ref = 1;
-  t->capture = new const char*[ncapture_];
+  t->capture = NULL;
+  t->capture0 = NULL;
+  t->capture1 = NULL;
   return t;
+}
+
+NFA::CaptureNode* NFA::AllocCaptureNode(CaptureNode* parent, int slot,
+                                        const char* pos) {
+  CaptureNode* n = capture_freelist_;
+  if (n != NULL) {
+    capture_freelist_ = n->next_free;
+  } else {
+    capture_arena_.emplace_back();
+    n = &capture_arena_.back();
+  }
+  n->parent = parent;
+  IncrefCapture(parent);
+  n->pos = pos;
+  n->slot = slot;
+  n->ref = 1;
+  n->depth = (parent != NULL) ? parent->depth + 1 : 1;
+  return n;
+}
+
+void NFA::DecrefCapture(CaptureNode* n) {
+  // Iterative, as a chain can be long.  Each node is
+  // freed at most once, so this is amortized O(1) per allocation.
+  while (n != NULL && --n->ref == 0) {
+    CaptureNode* parent = n->parent;
+    n->next_free = capture_freelist_;
+    capture_freelist_ = n;
+    n = parent;
+  }
+}
+
+void NFA::SaveMatch(Thread* t, const char* end) {
+  IncrefCapture(t->capture);  // incref first: may equal match_node_
+  DecrefCapture(match_node_);
+  match_node_ = t->capture;
+  match0_ = t->capture0;
+  match1_ = end;
+  matched_ = true;
+}
+
+void NFA::MaterializeCapture(const char** dst, CaptureNode* n,
+                             const char* capture0, const char* capture1) {
+  memset(dst, 0, ncapture_ * sizeof dst[0]);
+  memset(capture_seen_.data(), 0, ncapture_);
+  int filled = 0;
+  for (; n != NULL && filled < ncapture_; n = n->parent) {
+    if (n->slot < ncapture_ && !capture_seen_[n->slot]) {
+      capture_seen_[n->slot] = 1;
+      dst[n->slot] = n->pos;
+      filled++;
+    }
+  }
+  if (ncapture_ > 0)
+    dst[0] = capture0;
+  if (ncapture_ > 1)
+    dst[1] = capture1;
+}
+
+void NFA::MaybeFlatten(Thread* t) {
+  // Allow some slack over ncapture_ so that flattening is
+  // amortized over many writes; see the declaration comment.
+  if (t->capture == NULL || t->capture->depth <= 4 * ncapture_ + 64)
+    return;
+  MaterializeCapture(capture_scratch_.data(), t->capture,
+                     t->capture0, t->capture1);
+  CaptureNode* head = NULL;
+  for (int i = 0; i < ncapture_; i++) {
+    if (capture_scratch_[i] == NULL)
+      continue;
+    CaptureNode* n = AllocCaptureNode(head, i, capture_scratch_[i]);
+    DecrefCapture(head);  // drop our ref; n holds the parent ref
+    head = n;
+  }
+  DecrefCapture(t->capture);
+  t->capture = head;
 }
 
 NFA::Thread* NFA::Incref(Thread* t) {
@@ -185,6 +313,8 @@ void NFA::Decref(Thread* t) {
   if (t->ref > 0)
     return;
   ABSL_DCHECK_EQ(t->ref, 0);
+  DecrefCapture(t->capture);
+  t->capture = NULL;
   t->next = freelist_;
   freelist_ = t;
 }
@@ -226,7 +356,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
       continue;
     if (q->has_index(id)) {
       if (ExtraDebug)
-        absl::FPrintF(stderr, "  [%d%s]\n", id, FormatCapture(t0->capture));
+        absl::FPrintF(stderr, "  [%d%s]\n", id, FormatCapture(t0));
       continue;
     }
 
@@ -272,10 +402,12 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
         // once we finish exploring this possibility.
         stk[nstk++] = {0, t0};
 
-        // Record capture.
+        // Record capture: prepend one persistent node, O(1).
         t = AllocThread();
-        CopyCapture(t->capture, t0->capture);
-        t->capture[j] = p;
+        t->capture = AllocCaptureNode(t0->capture, j, p);
+        t->capture0 = (j == 0) ? p : t0->capture0;
+        t->capture1 = (j == 1) ? p : t0->capture1;
+        MaybeFlatten(t);
         t0 = t;
       }
       a = {ip->out(), NULL};
@@ -289,7 +421,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
       t = Incref(t0);
       *tp = t;
       if (ExtraDebug)
-        absl::FPrintF(stderr, " + %d%s\n", id, FormatCapture(t0->capture));
+        absl::FPrintF(stderr, " + %d%s\n", id, FormatCapture(t0));
 
       if (ip->hint() == 0)
         break;
@@ -301,7 +433,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, absl::string_view context,
       t = Incref(t0);
       *tp = t;
       if (ExtraDebug)
-        absl::FPrintF(stderr, " ! %d%s\n", id, FormatCapture(t0->capture));
+        absl::FPrintF(stderr, " ! %d%s\n", id, FormatCapture(t0));
 
     Next:
       if (ip->last())
@@ -340,7 +472,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
 
     if (longest_) {
       // Can skip any threads started after our current best match.
-      if (matched_ && match_[0] < t->capture[0]) {
+      if (matched_ && match0_ < t->capture0) {
         Decref(t);
         continue;
       }
@@ -364,8 +496,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
           break;
         // The match is ours if we want it.
         if (ip->greedy(prog_) || longest_) {
-          CopyCapture(match_, t->capture);
-          matched_ = true;
+          SaveMatch(t, t->capture1);
 
           Decref(t);
           for (++i; i != runq->end(); ++i) {
@@ -384,9 +515,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
         // by storing p instead of p-1. (What would the latter even mean?!)
         // This complements the special case in NFA::Search().
         if (p == NULL) {
-          CopyCapture(match_, t->capture);
-          match_[1] = p;
-          matched_ = true;
+          SaveMatch(t, p);
           break;
         }
 
@@ -397,18 +526,14 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
           // Leftmost-longest mode: save this match only if
           // it is either farther to the left or at the same
           // point but longer than an existing match.
-          if (!matched_ || t->capture[0] < match_[0] ||
-              (t->capture[0] == match_[0] && p-1 > match_[1])) {
-            CopyCapture(match_, t->capture);
-            match_[1] = p-1;
-            matched_ = true;
+          if (!matched_ || t->capture0 < match0_ ||
+              (t->capture0 == match0_ && p-1 > match1_)) {
+            SaveMatch(t, p-1);
           }
         } else {
           // Leftmost-biased mode: this match is by definition
           // better than what we've already found (see next line).
-          CopyCapture(match_, t->capture);
-          match_[1] = p-1;
-          matched_ = true;
+          SaveMatch(t, p-1);
 
           // Cut off the threads that can only find matches
           // worse than the one we just found: don't run the
@@ -430,7 +555,10 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, absl::string_view context,
   return 0;
 }
 
-std::string NFA::FormatCapture(const char** capture) {
+std::string NFA::FormatCapture(Thread* t) {
+  MaterializeCapture(capture_scratch_.data(), t->capture,
+                     t->capture0, t->capture1);
+  const char** capture = capture_scratch_.data();
   std::string s;
   for (int i = 0; i < ncapture_; i+=2) {
     if (capture[i] == NULL)
@@ -487,8 +615,11 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
     ncapture_ = 2;
   }
 
-  match_ = new const char*[ncapture_];
-  memset(match_, 0, ncapture_*sizeof match_[0]);
+  capture_scratch_ = PODArray<const char*>(ncapture_);
+  capture_seen_ = PODArray<char>(ncapture_);
+  match_node_ = NULL;
+  match0_ = NULL;
+  match1_ = NULL;
   matched_ = false;
 
   // For debugging prints.
@@ -522,7 +653,7 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
         Thread* t = i->value();
         if (t == NULL)
           continue;
-        absl::FPrintF(stderr, " %d%s", i->index(), FormatCapture(t->capture));
+        absl::FPrintF(stderr, " %d%s", i->index(), FormatCapture(t));
       }
       absl::FPrintF(stderr, "\n");
     }
@@ -545,8 +676,15 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
             break;
 
           case kInstCapture:
-            if (ip->cap() < ncapture_)
-              match_[ip->cap()] = p;
+            if (ip->cap() < ncapture_) {
+              CaptureNode* n = AllocCaptureNode(match_node_, ip->cap(), p);
+              DecrefCapture(match_node_);
+              match_node_ = n;
+              if (ip->cap() == 0)
+                match0_ = p;
+              if (ip->cap() == 1)
+                match1_ = p;
+            }
             id = ip->out();
             continue;
 
@@ -555,7 +693,7 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
             continue;
 
           case kInstMatch:
-            match_[1] = p;
+            match1_ = p;
             matched_ = true;
             break;
         }
@@ -583,8 +721,12 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
       }
 
       Thread* t = AllocThread();
-      CopyCapture(t->capture, match_);
-      t->capture[0] = p;
+      // Share the (usually empty) match capture list, as the old
+      // code copied the match array here; capture[0] is overridden.
+      t->capture = match_node_;
+      IncrefCapture(t->capture);
+      t->capture0 = p;
+      t->capture1 = match1_;
       AddToThreadq(runq, start_, p < etext_ ? p[0] & 0xFF : -1, context, p,
                    t);
       Decref(t);
@@ -616,14 +758,17 @@ bool NFA::Search(absl::string_view text, absl::string_view context,
   }
 
   if (matched_) {
+    MaterializeCapture(capture_scratch_.data(), match_node_,
+                       match0_, match1_);
     for (int i = 0; i < nsubmatch; i++)
       submatch[i] = absl::string_view(
-          match_[2 * i],
-          static_cast<size_t>(match_[2 * i + 1] - match_[2 * i]));
+          capture_scratch_[2 * i],
+          static_cast<size_t>(capture_scratch_[2 * i + 1] -
+                              capture_scratch_[2 * i]));
     if (ExtraDebug)
       absl::FPrintF(stderr, "match (%d,%d)\n",
-                    match_[0] - btext_,
-                    match_[1] - btext_);
+                    match0_ - btext_,
+                    match1_ - btext_);
     return true;
   }
   return false;
